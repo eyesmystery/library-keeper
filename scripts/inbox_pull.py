@@ -133,7 +133,11 @@ def pull(again=False):
                 if c.get("data") and re.fullmatch(r"jpg|png|webp", str(c.get("ext") or "")) and str(c.get("book_id")).isdigit():
                     with open(os.path.join(cdir, f"{int(c['book_id'])}.{c['ext']}"), "wb") as f:
                         f.write(base64.b64decode(c["data"]))
-        meta = {k: v for k, v in doc.items() if k not in ("markdown", "covers")}
+        # CATSYNC: the library's catalog, saved beside the file; applied by scripts/apply_library_catalog.py (never here)
+        if isinstance(doc.get("catalog"), dict) and doc["catalog"].get("books"):
+            with open(os.path.join(OUT, stem + "_catalog.json"), "w", encoding="utf-8") as f:
+                json.dump(doc["catalog"], f, ensure_ascii=False)
+        meta = {k: v for k, v in doc.items() if k not in ("markdown", "covers", "catalog")}
         meta["covers"] = [{k: v for k, v in c.items() if k != "data"} for c in cov]
         with open(os.path.join(OUT, stem + ".json"), "w", encoding="utf-8") as f:
             json.dump(meta, f, ensure_ascii=False, indent=1)

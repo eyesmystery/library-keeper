@@ -254,8 +254,23 @@ def build_file(scope="open", reason="weekly", by=None, request_id=None):
             version = f.read().strip()
     except OSError:
         version = None
+    catalog = None
+    try:
+        # CATSYNC (Ibrahim 2026-11-22 / 2026-12-03 «ابدأ المزامنة»): the library's whole catalog travels in the file, compact
+        import catalog_sync
+        import models
+        _c = models.get_connection()
+        try:
+            catalog = catalog_sync.export_rows(_c)
+        finally:
+            _c.close()
+        counts = dict(counts, catalog=catalog["count"])
+    except Exception:  # noqa: BLE001 - the catalog never stops the report itself
+        catalog = None
     doc = {"format": FORMAT, "created": _now(), "reason": reason, "scope": scope, "request_id": request_id,
            "by": by, "version": version, "counts": counts, "markdown": body, "covers": cover_items}
+    if catalog:
+        doc["catalog"] = catalog
     blob = sealed.seal(key, json.dumps(doc, ensure_ascii=False).encode("utf-8"))
     if len(blob) > MAX_FILE:
         raise SendError("ملف البلاغات أكبر من المسموح")

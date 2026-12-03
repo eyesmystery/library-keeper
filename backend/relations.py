@@ -86,12 +86,34 @@ def compute(books, profiles):
                 if t["series_position"] == s["series_position"] + 1:
                     out.append((s["book_id"], t["book_id"], "series_next", f"الجزء {t['series_position']} من {t['series_name']}", 0.9))
     # card-based: only researched cards, same format
+    # QADFIX47 (Ibrahim 2026-11-22: «ابغى رواية من نفس الشعور لرواية 1984» never brought «عالم جديد شجاع», three editions in stock): (1) the
+    # themes were compared as written — «الديستوبيا» (4717) never met «ديستوبيا» (5310 «1984», 3641, 4098): they are compared without «ال»
+    # (the reason still shows the target's own words); (2) two of its editions (2430, 1694) and two of «1984» (2899, 2983) have a card with
+    # no themes and no moods: such a card is read with the themes and moods of another edition of the same work (same author, the same
+    # title or one that begins with it)
+    _ed47 = {}
+    for b in books:
+        p = profiles.get(b["book_id"])
+        if p and p.get("overall_status") in CARD_STATUSES and (_jl(p.get("themes")) or _jl(p.get("moods"))):
+            _ed47.setdefault(_norm(b.get("author")), []).append((_norm(b.get("title")), p))
+    own47 = set()
+
+    def _work_card47(b, p):
+        if _jl(p.get("themes")) or _jl(p.get("moods")):
+            own47.add(b["book_id"])
+            return set(_jl(p.get("themes"))), set(_jl(p.get("moods")))
+        t = _norm(b.get("title"))
+        for k, q in _ed47.get(_norm(b.get("author")), []):
+            if k and t and (k == t or t.startswith(k + " ") or k.startswith(t + " ")):
+                return set(_jl(q.get("themes"))), set(_jl(q.get("moods")))
+        return set(), set()
     carded = []
     for b in books:
         p = profiles.get(b["book_id"])
         if p and p.get("overall_status") in CARD_STATUSES and p.get("format") \
                 and p.get("series_dependency") != "requires_previous":  # a later volume is never an alternative
-            carded.append((b, p, set(_jl(p.get("themes"))), set(_jl(p.get("moods")))))
+            _th47, _mo47 = _work_card47(b, p)
+            carded.append((b, p, _th47, _mo47))
     by_format = {}
     for item in carded:
         by_format.setdefault(item[1]["format"], []).append(item)
@@ -102,7 +124,8 @@ def compute(books, profiles):
                     continue
                 if (sb.get("language") or "ar") != (tb.get("language") or "ar"):
                     continue  # a visitor reading this edition is offered books in the same language
-                th, mo = sorted(sth & tth), sorted(smo & tmo)
+                _stk = {_theme_key47(x) for x in sth}
+                th, mo = sorted(x for x in tth if _theme_key47(x) in _stk), sorted(smo & tmo)
                 score = 2 * len(th) + len(mo) + int(bool(sp.get("pace")) and sp.get("pace") == tp.get("pace")) \
                     + int(bool(sp.get("emotional_weight")) and sp.get("emotional_weight") == tp.get("emotional_weight"))
                 if score >= 3 and (th or len(mo) >= 2):
@@ -124,14 +147,40 @@ def compute(books, profiles):
     out += _same_topic(books, profiles, {(r[0], r[1]) for r in out if r[2] == "similar"})
     # keep the strongest few per (source, type)
     # ties by target: the same relations kept in every run, whatever the string hashing (AUDFIX 2026-10-15)
-    out.sort(key=lambda r: (r[0], r[2], -r[4], r[1]))
-    kept, count = [], {}
+    # QADFIX47: equal strength goes to the work written closest in time to the source's (1984 / 1949: «عالم جديد شجاع» 1932 before
+    # «حكاية الجارية» 1985), an edition with its own card before one read with another edition's, and one edition of a work per source
+    by_id = {b["book_id"]: b for b in books}
+
+    def _yr(i):
+        y = (by_id.get(i) or {}).get("original_year")
+        return y if isinstance(y, int) else None
+
+    def _yd(r):
+        a, b_ = _yr(r[0]), _yr(r[1])
+        return abs(a - b_) if (a is not None and b_ is not None) else 9999
+
+    def _work(i):
+        b = by_id.get(i) or {}
+        return (_norm(b.get("author")), _yr(i) or _norm(b.get("title")))
+    out.sort(key=lambda r: (r[0], r[2], -r[4], r[2] in ("same_author", "series_prev", "series_next") or r[1] not in own47,
+                            0 if r[2] in ("same_author", "series_prev", "series_next") else _yd(r), r[1]))
+    kept, count, works = [], {}, set()
     for r in out:
         k = (r[0], r[2])
+        if r[2] not in ("same_author", "series_prev", "series_next"):
+            wk = (r[0], r[2], _work(r[1]))
+            if wk in works:
+                continue
+            works.add(wk)
         if count.get(k, 0) < PER_TYPE.get(r[2], 3):
             kept.append(r)
             count[k] = count.get(k, 0) + 1
     return kept
+
+
+def _theme_key47(theme):
+    """QADFIX47: a theme compared without «ال» on its words («الديستوبيا» = «ديستوبيا»)."""
+    return " ".join(w[2:] if w.startswith("ال") and len(w) > 4 else w for w in _norm(theme).split())
 
 
 TOPIC_COMMON_SHARE = 0.015  # a keyword on more than this share of the keyworded books says nothing («رواية»، «مصر»)

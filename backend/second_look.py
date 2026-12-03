@@ -76,6 +76,11 @@ def needed(first, messages):
         return False
     if dbg.get("firm28"):
         return False   # QADFIX28: our records settled the answer; a second reading only replaced it with a worse one
+    if dbg.get("publisher_left47") and first.get("books"):
+        # QADFIX47 (QAD 2026-11-22 case 26.1, medium): «نهضة مصر حقهم قصص صغار؟ بنتي ٧» — the first answer said none of نهضة مصر's books fits
+        # and offered children's books of other houses; the second reading («قصص أطفال لعمر ٧») dropped the publisher and the reply no longer
+        # said a word about it. Our records settled that: the first answer stands
+        return False
     last = ""
     for m in reversed(messages or []):
         if isinstance(m, dict) and m.get("role") == "user":

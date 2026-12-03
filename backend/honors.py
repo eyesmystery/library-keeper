@@ -258,6 +258,11 @@ def matches_award(book_id, keys, year=None, min_year=None, max_year=None, result
     d = load()
     want_any = "any" in keys
     rows = []
+    if results and "winner" not in results and any(
+            _wanted(r, keys, want_any) and r["result"] == "winner" for r in d["book"].get(book_id, [])):
+        # QADFIX40 (QAD 2026-11-15, grave 11.1): «وصلت للقائمة القصيرة بس ما فازت» — a book that won the prize (and was listed for
+        # it on the way) is no answer to a wish for the books that did not win it
+        return []
     for r in d["book"].get(book_id, []):
         if _wanted(r, keys, want_any) and _in_years(r, year, min_year, max_year) and (not results or r["result"] in results):
             rows.append((r["result"] != "winner", reason_label(r)))

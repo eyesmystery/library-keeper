@@ -110,6 +110,24 @@ def _load(value):
         return []
 
 
+_ABD51 = re.compile(r"(?:^| )عبد(?: ?ال)\w")
+
+
+def abd_joined51(k):
+    """QADFIX51: a name key with «عبد ال…» written joined («عبد المحسن» -> «عبدالمحسن»)."""
+    return re.sub(r"(^| )عبد (ال\w+)", r"\1عبد\2", k or "")
+
+
+def _abd_index(conn):
+    """QADFIX51: joined-«عبدال» name key -> author_id (the first record of each, as _index)."""
+    idx = {}
+    for r in conn.execute("SELECT author_id, name_ar, name_latin, aliases FROM authors"):
+        for n in [r["name_ar"], r["name_latin"]] + _load(r["aliases"]):
+            if n and key(n):
+                idx.setdefault(abd_joined51(key(n)), r["author_id"])
+    return idx
+
+
 def _index(conn):
     """normalized name/alias -> author_id"""
     idx = {}
@@ -576,7 +594,32 @@ def _latin_typo_match(k, conn):
     scores.sort(reverse=True)
     if scores and scores[0][0] >= 0.9 and (len(scores) == 1 or scores[1][1] == scores[0][1] or scores[1][0] < scores[0][0] - 0.04):
         return scores[0][1]
-    return None
+    return surname_typo53(k, conn)
+
+
+def _one_edit53(a, b):
+    """QADFIX53: a and b are one typing slip apart (a letter more, less, or another)."""
+    if a == b or abs(len(a) - len(b)) > 1:
+        return False   # (the family name written right is left to the rules before: the full name may still be asked)
+    if len(a) == len(b):
+        return sum(x != y for x, y in zip(a, b)) == 1
+    s, l = (a, b) if len(a) < len(b) else (b, a)
+    return any(l[:i] + l[i + 1:] == s for i in range(len(l)))
+
+
+def surname_typo53(k, conn):
+    """QADFIX53 (QAD 2026-11-28 case 25.1, medium): "is there any Murakammi in English?" → "What is the author's full name?" while 1Q84 is in
+    stock: one Latin word (5 letters or more) one typing slip from the family name (the last word) of exactly one author's Latin name or
+    alias is that author («Murakammi», «Murakamy» → Haruki Murakami); two authors of that family name → None (the question stays)."""
+    if not _LATIN_KEY.match(k or "") or " " in k or len(k) < 5:
+        return None
+    hits = set()
+    for name_key, aid in _index(conn).items():
+        if _LATIN_KEY.match(name_key) and " " in name_key:
+            last = name_key.split()[-1]
+            if len(last) >= 5 and _one_edit53(k, last):
+                hits.add(aid)
+    return next(iter(hits)) if len(hits) == 1 else None
 
 
 def _spelling_match(k, conn):
@@ -629,6 +672,11 @@ def lookup(name, conn=None, spelling=True):
     try:
         try:
             aid = _index(conn).get(k)
+            if aid is None and _ABD51.search(k):
+                # QADFIX51 (QAD 2026-11-25 case 41.1, from QADFIX50): «بدر بن عبدالمحسن» / «عبد الله البصيص» — «عبد» and the name after it
+                # are one name written joined or apart; a lookup miss tries the other writing (lookup only: the index keys and
+                # sync() are unchanged)
+                aid = _abd_index(conn).get(abd_joined51(k))
             if aid is None and spelling:
                 aid = _spelling_match(k, conn)
             if aid is None and spelling:

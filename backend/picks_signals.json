@@ -1,44 +1,36 @@
 {
-"month": "2026-11",
-"built_at": "2026-11-01T09:00:04+03:00",
+"month": "2026-12",
+"built_at": "2026-12-01T09:01:16+03:00",
 "lists": [
 {
 "key": "neelwafurat",
-"label": "الأكثر مبيعًا في نيل وفرات (سبتمبر ٢٠٢٦)",
+"label": "الأكثر مبيعًا في نيل وفرات (أكتوبر ٢٠٢٦)",
 "url": "https://www.neelwafurat.com/catbs.aspx?file=00&search=books",
-"fetched_at": "2026-11-01T08:58:00+03:00",
+"fetched_at": "2026-12-01T09:01:00+03:00",
 "books": [
 {
-"book_id": 3280,
-"rank": 8
+"book_id": 5722,
+"rank": 2
 },
 {
-"book_id": 3074,
-"rank": 23
+"book_id": 5357,
+"rank": 22
 },
 {
-"book_id": 3098,
-"rank": 29
+"book_id": 1960,
+"rank": 25
 },
 {
-"book_id": 4349,
-"rank": 33
+"book_id": 5718,
+"rank": 34
 },
 {
-"book_id": 5242,
-"rank": 49
+"book_id": 3567,
+"rank": 53
 },
 {
-"book_id": 1047,
-"rank": 59
-},
-{
-"book_id": 5513,
-"rank": 67
-},
-{
-"book_id": 5492,
-"rank": 69
+"book_id": 3368,
+"rank": 55
 }
 ]
 },
@@ -46,11 +38,15 @@
 "key": "abjjad_trending",
 "label": "الأكثر رواجًا الآن في أبجد",
 "url": "https://www.abjjad.com/books/lists/78/%D8%A7%D9%84%D8%A7%D9%83%D8%AB%D8%B1-%D8%B1%D9%88%D8%A7%D8%AC%D8%A7-%D8%A7%D9%84%D8%A7%D9%86",
-"fetched_at": "2026-11-01T08:58:00+03:00",
+"fetched_at": "2026-12-01T09:05:00+03:00",
 "books": [
 {
-"book_id": 1988,
-"rank": 19
+"book_id": 2843,
+"rank": 17
+},
+{
+"book_id": 5532,
+"rank": 20
 }
 ]
 },
@@ -58,7 +54,7 @@
 "key": "abjjad_most_read",
 "label": "الأكثر قراءة في أبجد",
 "url": "https://www.abjjad.com/books/lists/31/%D8%A7%D9%84%D9%83%D8%AA%D8%A8-%D8%A7%D9%84%D8%A7%D9%83%D8%AB%D8%B1-%D9%82%D8%B1%D8%A7%D8%A1%D8%A9-%D8%B9%D9%84%D9%89-%D8%A7%D8%A8%D8%AC%D8%AF",
-"fetched_at": "2026-11-01T08:58:00+03:00",
+"fetched_at": "2026-12-01T09:05:00+03:00",
 "books": [
 {
 "book_id": 1988,
@@ -70,19 +66,27 @@
 },
 {
 "book_id": 5378,
-"rank": 12
+"rank": 11
 },
 {
 "book_id": 4558,
 "rank": 14
 },
 {
-"book_id": 3065,
+"book_id": 5532,
 "rank": 16
 },
 {
-"book_id": 5532,
+"book_id": 3065,
 "rank": 17
+},
+{
+"book_id": 5626,
+"rank": 19
+},
+{
+"book_id": 5153,
+"rank": 20
 }
 ]
 }

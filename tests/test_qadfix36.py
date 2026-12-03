@@ -111,7 +111,9 @@ ok(I[2] in _f and I[3] in _f, f"8.1 (first message): the shelf's adventures alre
 _r, _f, _g, _c = run(["بنت خالتي عمرها ١٢ سنة وتحب قصص الألغاز، وش يناسبها؟"], prefs={"subgenres": ["لغز"], "audience": "children"})
 ok(I[6] in _f and I[7] not in _f and I[6] in _c, f"fresh: a cousin of 12 who likes riddles → «لغز البيت المهجور», not the 4–7 one ({_f})")
 _r, _f, _g, _c = run(["ولدي عمره ١١ يحب قصص المغامرات"], prefs={"subgenres": ["مغامرة"], "audience": "children"})
-ok(I[2] not in _f and "رف اليافعين" not in _g, "a child of 11: the children's shelf only, as before")
+# (QADFIX48, QAD 2026-11-23 cases 5.1–5.3: a reader of 9–11 with a kind asked also gets the young readers' shelf books recorded for his
+# age or younger — «في أعماق البحر» 9–12 may come; one with no recorded age never does)
+ok(I[2] not in _f and I[5] not in _f, "a child of 11: no young readers' book without a recorded age or recorded older (QADFIX48)")
 _r, _f, _g, _c = run(["بنت أخوي عمرها ١٢، ابي قصص مغامرات من رف الأطفال"], prefs={"subgenres": ["مغامرة"], "audience": "children"})
 ok(I[2] not in _f and I[3] not in _f, "the children's shelf named: no young readers' shelf books")
 

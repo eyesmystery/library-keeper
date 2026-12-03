@@ -281,12 +281,13 @@ SENSITIVE_LABELS = {"violence": "عنف", "sexual_content": "مشاهد جريئ
                     "horror": "رعب", "substance_use": "مخدرات أو كحول", "self_harm": "إيذاء النفس",
                     "religious_controversy": "جدل ديني", "political": "مضمون سياسي", "grief": "فقد وحزن",
                     "none": "لا تنبيهات"}
-_AGE_NUM = re.compile(r"(عمره|عمرها|عمري|عمر|سنه|سنوات|سنين)\s*(\d{1,2})|(\d{1,2})\s*(سنه|سنوات|سنين)")
-_AGE_NUM_EN = re.compile(r"(?:age|aged)\s*(\d{1,2})|(?:for|my)?\s*(\d{1,2})\s*(?:years?|yrs?)\s*old")
+_AGE_NUM = re.compile(r"(عمره|عمرها|عمري|عمر|سنه|سنوات|سنين)\s*(\d{1,2})(?!\d)|(?<!\d)(\d{1,2})\s*(سنه|سنوات|سنين)")   # QADFIX50: «سنة 2023»
+_AGE_NUM_EN = re.compile(r"(?:age|aged)\s*(\d{1,2})(?!\d)|(?:for|my)?\s*(?<!\d)(\d{1,2})\s*(?:years?|yrs?)\s*old")
 
 
 def detect_audience(normalized_query):
-    normalized_query = chat_rules._num_words(" ".join(normalized_query.split()))   # «عمره عشر سنين» (QAD 2026-10-13)
+    # «عمره عشر سنين» (QAD 2026-10-13); QADFIX50 (case 35.1): «آخر ثلاث سنين» is a span of time, never a child of 3
+    normalized_query = chat_rules._num_words(chat_rules.strip_durations50(" ".join(normalized_query.split())))
     for m in _AGE_NUM.finditer(normalized_query.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))):
         age = int(m.group(2) or m.group(3))
         if 2 <= age <= 12:
@@ -475,6 +476,9 @@ _CLEAN_WISH = re.compile(
     r" (?:اي |أي )?(?:شي |شيء |محتوي |مشاهد |لقطات |اشياء |كلام |مواضيع |اشي )?(?:لل|ال)?(?:كبار|بالغين|جريئه|جريء|جريئ|جنسي|جنسيه|خادش|خادشه|اباحي|اباحيه"
     r"|قبلات|غير لائق|غير لائقه|عيب|قله ادب)(?: |$)"
     r"|(?:^| )(?:نظيف|نظيفه|نضيفه|نضيف)(?: |$)"
+    # QADFIX49 (QAD 2026-11-24 case 48.2, medium): «ما ابي فيه مخدرات، شي انظف» for a boy of 13 → then an adult novel with a self-harm
+    # warning: «أنظف» (cleaner), «شي محترم / مؤدب» ask for a clean book too
+    r"|(?:^| )(?:انظف|انضف|اكثر نظافه|محترم|محترمه|مؤدب|مؤدبه|موءدب)(?: |$)|(?:^| )cleaner(?: |$)"
     r"|(?:^| )(?:مضمون|مضمونه|مناسب|مناسبه|يناسب|تناسب|ينفع|تنفع)(?: لها| له)? (?:ل)?(?:عمرها|عمره|سنها|لعمرها|لعمره)(?: |$)"
     r"|(?:^| )(?:مضمون|مضمونه) (?:يناسب|تناسب|يناسبها|تناسبها|يناسبه|تناسبه|لعمرها|لعمره)(?: |$)"
     r"|clean (?:book|novel|story|read|romance)|(?:^| )clean(?: |$)|nothing (?:adult|explicit|inappropriate)|no (?:adult|explicit|sexual|mature)(?: |$)"
@@ -750,6 +754,10 @@ def score_book(book, prefs, card=None):
                                          prefs.get("adaptation_min_year"))
         if made:
             score += 4
+            # QADFIX45 (QAD 2026-11-20 case 27.2, minor): «مدام بوفاري» → «تحوّل إلى فيلم «ابنة رايان» (1970)» (a loose reworking) while the
+            # same record holds «مدام بوفاري» (2015): the adaptation under the book's own title is named first
+            _tk45 = " ".join(normalize(book.get("title") or "").split())
+            made = sorted(made, key=lambda l: (not (_tk45 and len(_tk45) >= 3 and _tk45 in " ".join(normalize(l).split())),))
             reasons.append("تحوّل إلى " + made[0])
     if prefs["genres"] and book.get("genre") in prefs["genres"]:
         score += 2
@@ -792,7 +800,31 @@ def author_matches(requested, stored):
     # Preserve the article in personal names: ماركيز is not الماركيز دو ساد.
     wanted = set(normalize(requested).split())
     actual = set(normalize(stored or "").split())
-    return bool(wanted) and wanted <= actual
+    if not wanted:
+        return False
+    if wanted <= actual:
+        return True
+    # QADFIX42 (QAD 2026-11-17 case 49.1, grave): «سلسلة جورج حقت ستيفن هوكينغ» → only his adult books, while the George books are
+    # «لوسي هوكينج وستيفن هوكينج»: the second of two co-authors carries «و», and the same person is written in a spelling his author
+    # record holds («هوكينج» / «هوكينغ»)
+    actual |= {w[1:] for w in actual if w.startswith("و") and len(w) > 3}
+    if wanted <= actual:
+        return True
+    return any(set(normalize(alt).split()) <= actual for alt in _author_spellings42(" ".join(normalize(requested).split())))
+
+
+@functools.lru_cache(maxsize=4096)
+def _author_spellings42(requested):
+    """QADFIX42: the other spellings (two words or more) that the author record of this name holds, else ()."""
+    if len(requested.split()) < 2:
+        return ()
+    try:
+        rec = authors.lookup(requested, spelling=False)
+    except Exception:  # noqa: BLE001
+        return ()
+    if not rec:
+        return ()
+    return tuple(n for n in authors.names_of(rec) if len(normalize(n).split()) >= 2 and " ".join(normalize(n).split()) != requested)
 
 
 # A subgenre word that is really a mood (Ibrahim, 2026-10-04): models put «رومانسية» sometimes in
@@ -814,6 +846,20 @@ def split_mood_subgenres(subgenres, moods):
             hard.append(s)
     soft = [w for mood in MOOD_SUBGENRES if mood in moods for w in MOOD_SUBGENRES[mood]]
     return hard, soft, moods
+
+
+_GOTHIC50 = {"قوطي", "قوطيه", "قوطيات", "قوطيون", "قوطيين", "gothic"}
+# QADFIX50 (case 1.1): words of a setting or a weather — they describe a kind of story asked beside them
+_ATMOS50 = {strip_al(normalize(w)) for w in """قصر قصور قلعه قلعة قلاع بيت بيوت منزل منازل قديم قديمه قديمة عتيق عتيقه مهجور مهجوره مهجورة
+ضباب ضبابي ضبابيه ضبابية كئيب كئيبه كئيبة كآبه كابه جو اجواء أجواء ظلام مظلم مظلمه ليل ليلي مطر ممطر عاصفه عواصف مقبره مقابر اشباح شبح
+دير سرداب ريف ريفي معزول معزوله نائي غابه غابات شتاء بارد بارده رطب موحش موحشه غامض غامضه and with mansion castle fog foggy gloomy dark
+old house manor moor moors misty rain night haunted""".split()}
+
+
+def atmosphere50(phrase):
+    ws = [strip_al(w) for w in normalize(str(phrase or "")).lower().split() if w not in ("و", "في", "فيه", "فيها", "مع", "a", "an", "the", "in")]
+    ws = [w[1:] if w[:1] in "وب" and len(w) > 3 and w[1:] in _ATMOS50 else w for w in ws]
+    return bool(ws) and all(w in _ATMOS50 for w in ws)
 
 
 def matching_subgenres(book, prefs, key="subgenres", card=None):
@@ -839,21 +885,150 @@ def matching_subgenres(book, prefs, key="subgenres", card=None):
             return True
         return bool(w) and w <= wv
     hits = [v for v in own if isinstance(v, str) and any(_hit(w, v) for w in wanted)]
+    if not hits and key == "subgenres":
+        hits = [v for v in own if isinstance(v, str) and any(_qualified_kind49(p, v) for p in prefs.get(key, []))]
+    if not hits and any(w & _GOTHIC50 for w in wanted):
+        # QADFIX50 (QAD 2026-11-25 case 1.1, medium; the QADFIX49 6.1 family): «رعب قوطي، قصر قديم وجو كئيب» → one book, while «ظل الريح»
+        # / «لعبة الملاك» («رواية قوطية»)، «أورا» («قوطية»)، «مرتفعات ويذرنج» (keyword «قوطي»)، Dracula ("Gothic") are in stock: gothic is a
+        # kind of its own — «قوطي / قوطية / القوطية الجنوبية / أدب قوطي / gothic», any gender or number, in a record's kinds or keywords
+        hits = [v for v in list(own) + _json_list(book.get("keywords")) if isinstance(v, str) and words(v) & _GOTHIC50]
     if (not hits and key == "subgenres" and any(w and w <= _CLASSIC34 for w in wanted)
             and (book.get("genre") or "").strip() in _CLASSIC_FORMS34 and (first_published(book) or 9999) < 1960):
         # QADFIX34 #4 (QAD 2026-11-11 case 8, medium): "List five classic novels you carry in English editions" → «Here are two» (only two
         # English copies carry the label «كلاسيكيات»), then two more, the five at the third message — while «Pride and Prejudice», «Jane
         # Eyre», «Great Expectations», «Dracula» are in stock: a novel, a play or a poem first published before 1960 is a classic too
         hits = ["كلاسيكيات"]
+    if not hits and key == "subgenres" and any(w & _MYSTERY_KIND44 for w in wanted):
+        # QADFIX44 (QAD 2026-11-19 case 18.3, medium; open since 11-18 16.2): «لا خليها قصة غموض وتحقيق» for a girl of 11 → «جورج والبحث
+        # عن الكنز الكوني», «ما أقدر أؤكد إنه غموض», while «الفارس الحالم 2 - لغز الرجل الحديدي» (9–12)، «لغز عملية السلمندر» (subgenre
+        # «لغز»)، «لغز وادي المساخيط» are in stock: the young shelves carry no kinds; «لغز / ألغاز» among a book's kinds, or a riddle or a
+        # detective in the title of a children's / young readers' book, is the mystery asked
+        if any(words(v) & _MYSTERY_KIND44 for v in own if isinstance(v, str)) or (
+                (book.get("genre") or "").strip() in ("أطفال", "يافعين", "قصص مصورة")
+                and _MYSTERY_TITLE.search(" " + normalize(book.get("title") or "") + " ")):
+            hits = ["غموض"]
     return hits
+
+
+# QADFIX49 (QAD 2026-11-24 case 6.1, grave; the adult form of QADFIX48 43.2): «ابغى رعب نفسي مو دموي» → two psychology books: the
+# subgenre «رعب نفسي» is on no record (ours say «رعب»), was dropped as a whole, and the search went by meaning to «العقل». A kind of story
+# with a qualifier («رعب نفسي»، «ثريلر نفسي»، «خيال علمي نفسي»، "psychological horror", «رعب قوطي») is that kind: a record of the kind
+# answers it (the kind's family too: «ثريلر» ~ «تشويق / إثارة»). The qualifier alone, or with a form («رواية نفسية»), is no kind here.
+_QUALIFIER49 = {"نفسي", "نفسيه", "سيكولوجي", "سيكولوجيه", "psychological", "psycho", "psych", "قوطي", "قوطيه", "gothic", "ادبي", "ادبيه",
+                "literary", "خفيف", "خفيفه", "مظلم", "مظلمه", "dark", "cozy", "خارق", "خارقه", "supernatural"}
+_NO_KIND49 = {"روايه", "روايات", "رواية", "novel", "novels", "fiction", "قصه", "قصص", "كتاب", "كتب", "book", "books", "ادب", "دراما", "drama",
+              "عمل", "شي", "شيء", "حاجه", "story", "stories", "تحليل", "علم", "طب", "صحه", "علاج"}
+
+
+def _qualified_kind49(phrase, label):
+    """«رعب نفسي» answered by a record's «رعب» (or a label of the horror family); False when the phrase has no qualifier."""
+    ws = [strip_al(w) for w in normalize(str(phrase or "")).lower().split()]
+    core = [w for w in ws if w not in _QUALIFIER49]
+    if len(core) == len(ws) or not core or set(core) <= _NO_KIND49:
+        return False
+    core = [w for w in core if w not in _NO_KIND49] or core
+    lw = {strip_al(w) for w in normalize(str(label or "")).lower().split()}
+    if set(core) <= lw:
+        return True
+    ct, lt = " ".join(core), " ".join(normalize(str(label or "")).lower().split())
+    for fam, (rx, _r) in _KIND_FAMILIES37.items():
+        if rx.search(ct) and rx.search(lt):
+            return True
+    return bool(set(core) & _MYSTERY_KIND44 and lw & _MYSTERY_KIND44)
+
+
+_QUAL_STEM49 = {"نفسي": r"نفس(?:ي|يه|ى)?|سيكولوج\S*|psycholog\S*|psycho", "نفسيه": "نفسي", "سيكولوجي": "نفسي", "سيكولوجيه": "نفسي",
+                "psychological": "نفسي", "psycho": "نفسي", "psych": "نفسي", "قوطي": r"قوطي(?:ه)?|gothic", "قوطيه": "قوطي", "gothic": "قوطي"}
+
+
+def qualifier_rx49(subgenres):
+    """The record words of the qualifiers in the wished kinds («رعب نفسي» -> «نفس / نفسي / سيكولوجي …»), or None (QADFIX49)."""
+    pats = []
+    for p in subgenres or ():
+        ws = [strip_al(w) for w in normalize(str(p or "")).lower().split()]
+        if not _qualified_kind49(p, " ".join(w for w in ws if w not in _QUALIFIER49)):
+            continue
+        for w in ws:
+            v = _QUAL_STEM49.get(w)
+            v = _QUAL_STEM49.get(v, v) if v in _QUAL_STEM49 else v
+            if v and v not in pats:
+                pats.append(v)
+    return re.compile(r"(?:^|[ _])(?:ال)?(?:" + "|".join(pats) + r")(?=[ _]|$)") if pats else None
+
+
+def qualified_rec49(b, card, rx):
+    """The book's own kinds, keywords or card themes carry the qualifier; its summary or hook an adjective form («نفسي / نفسية»)."""
+    for k in ("subgenres", "keywords"):
+        if any(rx.search(" " + " ".join(normalize(str(v)).lower().split()) + " ") for v in _json_list(b.get(k))):
+            return True
+    if any(rx.search(" " + " ".join(normalize(str(v)).lower().split()) + " ") for v in ((card or {}).get("themes") or [])):
+        return True
+    txt = " " + " ".join(normalize(re.sub(r"[^\w\s]", " ", (b.get("summary") or "") + " " + (b.get("hook") or ""))).lower().split()) + " "
+    return bool(re.search(r" (?:ال)?(?:نفسي|نفسيه|سيكولوجي\S*|قوطي|قوطيه|psychological|gothic) ", txt) and rx.search(txt))
+
+
+# QADFIX44 (case 18.3): the words of a mystery / detective kind (normalized, without «ال»)
+_MYSTERY_KIND44 = {"غموض", "لغز", "الغاز", "غاز", "تحقيق", "تحقيقات", "بوليسي", "بوليسيه", "جريمه", "جرائم", "تحري", "محقق", "مخبر",
+                   "mystery", "mysteries", "detective", "crime", "whodunit"}
 
 
 _CLASSIC34 = {"كلاسيكيات", "كلاسيكي", "كلاسيكيه", "كلاسيك", "classic", "classics", "classical"}
 # QADFIX39 #3: the English keywords that name a kind of story, read as our subgenre labels (only unambiguous ones)
 _EN_KIND39 = {"fantasy": "فانتازيا", "high fantasy": "فانتازيا", "epic fantasy": "فانتازيا ملحمية", "dark fantasy": "فانتازيا",
               "urban fantasy": "فانتازيا", "sci-fi": "خيال علمي", "sci fi": "خيال علمي", "science fiction": "خيال علمي", "scifi": "خيال علمي",
-              "horror": "رعب"}
+              "horror": "رعب",
+              # QADFIX41 (QAD 2026-11-16 cases 34.1–34.2, medium): «ويسترن» → «ما لقينا»، then «دراما وشخصيات» → Mahfouz, while «All the
+              # Pretty Horses» (keywords "Western") is in stock
+              "western": "ويسترن", "westerns": "ويسترن",
+              # QADFIX43 (QAD 2026-11-18 cases 28.1–28.2, medium): "became movies … thriller-ish" → "something darker, crime maybe?" → The
+              # Maze Runner, Frankenstein, then the Arabic «الطريق», while «No Country for Old Men» (keywords "Thriller", "Crime", a 2007
+              # film) is in stock: the English shelf's crime / suspense keywords say the kind too
+              "thriller": "تشويق", "thrillers": "تشويق", "suspense": "تشويق", "crime": "جريمة", "detective": "رواية بوليسية",
+              "mystery": "غموض", "dystopia": "ديستوبيا", "dystopian": "ديستوبيا",
+              # QADFIX52 (QAD 2026-11-27 cases 35.2–35.4, grave): an English historical novel under 100 SAR → Celeste Ng, then «none»,
+              # while Matrix, A Gentleman in Moscow, The Remains of the Day, Rules of Civility (keyword "Historical", no subgenre) are in stock
+              "historical": "رواية تاريخية", "historical fiction": "رواية تاريخية", "historical novel": "رواية تاريخية",
+              "historical-fiction": "رواية تاريخية"}
 _CLASSIC_FORMS34 = {"رواية", "مسرحية", "شعر", "قصص قصيرة"}
+_OUT_KIND52 = dict(_EN_KIND39, magic="فانتازيا", wizards="فانتازيا", witches="فانتازيا", dragons="فانتازيا", **{"magical": "فانتازيا"})
+# QADFIX53 (QAD 2026-11-28 cases 7.1–7.2, medium; returned from QADFIX52 36.2): «سيد الخواتم» is outside our stock with the Arabic Wikipedia
+# record's genres «فنتازيا / فنتازيا عليا / خيال مغامرات» — the kinds were read in English only, so no fantasy came. The Arabic labels too
+_OUT_KIND52.update({normalize(k): v for k, v in {
+    "فنتازيا": "فانتازيا", "فانتازيا": "فانتازيا", "فنتازيا عليا": "فانتازيا", "فانتازيا عليا": "فانتازيا", "فنتازيا ملحمية": "فانتازيا ملحمية",
+    "فانتازيا ملحمية": "فانتازيا ملحمية", "فنتازيا مظلمة": "فانتازيا", "فانتازيا مظلمة": "فانتازيا", "خيال سحري": "فانتازيا", "سحر": "فانتازيا",
+    "رواية فنتازيا": "فانتازيا", "رواية فانتازيا": "فانتازيا", "أدب فنتازي": "فانتازيا", "فنتازيا حضرية": "فانتازيا",
+    "خيال علمي": "خيال علمي", "رواية خيال علمي": "خيال علمي", "رعب": "رعب", "رواية رعب": "رعب", "أدب الرعب": "رعب",
+    "غموض": "غموض", "رواية غموض": "غموض", "جريمة": "جريمة", "رواية جريمة": "جريمة", "رواية بوليسية": "رواية بوليسية",
+    "بوليسية": "رواية بوليسية", "تشويق": "تشويق", "إثارة": "تشويق", "رواية تشويق": "تشويق", "ديستوبيا": "ديستوبيا",
+    "أدب ديستوبي": "ديستوبيا", "رواية تاريخية": "رواية تاريخية", "خيال تاريخي": "رواية تاريخية", "ويسترن": "ويسترن"}.items()})
+
+
+_FANTASY_EL53 = {normalize(w) for w in (
+    "ممالك الممالك مملكه المملكه مملكة المملكة تنين التنين تنانين التنانين سحر السحر ساحر الساحر سحره السحره سحرة السحرة ساحرات الساحرات "
+    "ساحره الساحره عوالم العوالم عالم سحري سحريه خياليه خيالي اسطوري اسطوريه اساطير الاساطير وحوش الوحوش اقزام الاقزام جن الجن عفاريت "
+    "العفاريت فرسان الفرسان سيوف السيوف عروش العروش قلاع القلاع اميرات ملوك الملوك و في فيها فيه عن مع ومع "
+    "kingdoms kingdom dragons dragon magic wizards wizard witches sorcery realms knights elves castles and with of").split()}
+_FANTASY_CORE53 = {normalize(w) for w in ("ممالك الممالك مملكه المملكه تنين التنين تنانين التنانين سحر السحر ساحر الساحر سحره السحره سحرة السحرة "
+                                          "ساحرات الساحرات عوالم سحريه اقزام الاقزام عروش العروش kingdoms dragons dragon magic wizards wizard "
+                                          "witches sorcery realms elves").split()}
+
+
+def fantasy_element53(phrase):
+    """QADFIX53 (case 7.2): the phrase is only fantasy's elements («الممالك»، «التنانين»، «سحر وممالك وتنانين»، "dragons and kingdoms");
+    «مملكة البحرين»، «تاريخ الممالك الإسلامية» are not (a place or a history word beside it)."""
+    ws = [w[1:] if w not in _FANTASY_EL53 and w[:1] in ("و", "ب") and w[1:] in _FANTASY_EL53 else w
+          for w in normalize(re.sub(r"[؟?!.،,\-]", " ", str(phrase or ""))).lower().split()]
+    return bool(ws) and set(ws) <= _FANTASY_EL53 and bool(set(ws) & _FANTASY_CORE53)
+
+
+def outside_kinds52(outside):
+    """QADFIX52 (case 36.2): the kinds of story a missing book's outside record names in its genres («Fantasy», «Magic» -> «فانتازيا»)."""
+    out = set()
+    for g in list((outside or {}).get("genres") or []):
+        k = " ".join(normalize(str(g or "")).lower().split())
+        if k in _OUT_KIND52:
+            out.add(_OUT_KIND52[k])
+    return out
 
 
 def ai_tokens(ai):
@@ -999,6 +1174,9 @@ def kid_shelf32(book, card):
 _YOUNG_KIND33 = {
     "fantasy": re.compile(r"سحر|ساحر|مسحور|فانتازيا|فنتازيا|خيالي|تنين|تنانين|اسطور|fantasy|magic|wizard|witch|dragon"),
     "mystery": re.compile(r"لغز|الغاز|غموض|غامض|جريم|جرائم|جرايم|بوليسي|محقق|القاتل|mystery|mysteries|murder|detective|whodunit|crime"),
+    # QADFIX50 (QAD 2026-11-25 case 8.1, medium): «ولدي عمره ١٤ ويبي رواية أكشن ومطاردات» → Lee Child's adult «طابق مخصص للقتل» second: the
+    # young shelves' adventures («رينكو والكنز»، «ريمي بلا عائلة») are the action asked for a young reader
+    "action": re.compile(r"اكشن|مطارد|حركه|قتال|action|chase"),
 }
 # in the book's record, whole words only («بيلجريم» is no «جريمة»)
 _YOUNG_PRE33 = r"(?:^| )(?:[وبلفك]|ال|وال|بال|فال|كال|لل)?"
@@ -1007,6 +1185,8 @@ _YOUNG_KIND33_REC = {
                           r"|\b(?:fantasy|magic\w*|wizards?|witch\w*|dragons?)\b"),
     "mystery": re.compile(_YOUNG_PRE33 + r"(?:لغز\S*|الغاز|غموض|غامض\S*|جريم\S*|جرائم|جرايم|بوليسي\S*|محقق\S*|قاتل|القاتل)(?= |$)"
                           r"|\b(?:myster\w*|murder\w*|detectives?|whodunit|crimes?)\b"),
+    "action": re.compile(_YOUNG_PRE33 + r"(?:مغامر\S*|مطارد\S*|اكشن|هروب|مهمه|جاسوس\S*|كنز|كنوز|قراصنه)(?= |$)"
+                         r"|\b(?:action|adventures?|chases?|spy|spies|treasure|pirates?)\b"),
 }
 # QADFIX33 #1: a young-shelf book whose own summary speaks of the content the visitor refuses («فيه استغلال وعنف») is not offered for it
 _AVOID_TEXT33 = {"violence": re.compile(r"(?:^| )(?:[وبل]|ال|وال|بال)?(?:عنف|عنفا|عنيف|عنيفه|عنيفا|قتل|يقتل|تقتل|مقتل|مقتله|دماء|دموي|دمويه|ذبح|سفاح)(?= |$)"
@@ -1030,7 +1210,7 @@ def young_kind_word33(book, kinds):
     for k in ("title", "subgenres", "keywords", "subjects", "summary"):
         txt = _rec_text33(book.get(k))
         for kind in sorted(kinds):
-            for m in _YOUNG_KIND33_REC[kind].finditer(txt):
+            for m in (_YOUNG_KIND33_REC.get(kind) or _KIND_FAMILIES37[kind][1]).finditer(txt):   # (QADFIX48: + the QADFIX37 families)
                 w = m.group(0).strip()
                 count += 1
                 rank = 0 if k != "summary" else (2 if _YOUNG_WEAK33.match(w) else 1)
@@ -1128,12 +1308,888 @@ _STYLE_ADJ38 = {normalize(w) for w in (
 _STYLE_LINK38 = {normalize(w) for w in "و ذات ذو ذو بها فيها فيه عن من مو مش غير بعيده بعيدة بعيد عن بدون بلا وبعيده وبعيدة and with not".split()}
 
 
+# QADFIX41 (QAD 2026-11-16 case 34.2, medium): «ويسترن» → our question «يميل للدراما والشخصيات؟» → «دراما وشخصيات» searched «الشخصيات» as
+# a subject (Mahfouz «المرايا»، satire) and the western went silently: characters (deep, drawn, strong) are a wish on the writing
+_CHAR41 = {normalize(w) for w in "شخصيات الشخصيات شخصيه الشخصيه characters character".split()}
+_CHAR_ADJ41 = {normalize(w) for w in "دراما الدراما درامي و عميقه عميقة عميق مرسومه مرسومة قويه قوية قوي حيه حية واقعيه واقعية "
+                                     "معقده معقدة مركبه مركبة محوريه محورية رئيسيه رئيسية واضحه واضحة بشخصيات driven deep strong well "
+                                     "drawn complex main".split()}
+
+
+_SERIES42 = re.compile(r"(?:^| )[وب]?(?:ال)?(?:سلسله|سلاسل|قصص|حكايات|مغامرات) (?:ال)?(\S{3,})|(?:^| )(?:the )?([a-z]{3,}) series(?: |$)")
+_SERIES_GENERIC42 = {normalize(w) for w in (
+    "كتب كتاب قصص قصه روايات روايه اطفال الاطفال كامله كاملة كلها مغامرات علميه علمية تعليميه تعليمية جديده جديدة حقت حق حقه حقها "
+    "تبع تبعه اللي الي هذي هذه هالسلسله له لها كاملا whole entire complete his her their kids children science adventure "
+    "any some the this that these those all other whole full new good قبل بعد عن من في مع للاطفال للصغار قصيره قصيرة طويله طويلة "
+    "حلوه حلوة جميله جميلة مصوره مصورة").split()}
+
+
+def _book_author_ids42(book_id):
+    try:
+        conn = authors.get_connection()
+        try:
+            return {r[0] for r in conn.execute("SELECT author_id FROM book_authors WHERE book_id = ? AND role = 'author'", (book_id,))}
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001
+        return set()
+
+
+def _same_work_other_title42(mentioned, other_form, asked_books, all_books, language):
+    """QADFIX42 (case 31.1): for a title the visitor named that matched no copy of its own, but a copy in the other language under another
+    name of the work (other_form), our available copies in the page's language by the same author whose title shares a distinctive word
+    (four letters or more, «ال» off) with the visitor's title («كبرياء وتحامل» -> «كبرياء وهوى»)."""
+    page = "en" if language == "en" else "ar"
+    unmatched = [m for m in mentioned if isinstance(m, str) and not any(is_available(x) for x in match_titles([m], all_books, max_rank=1))]
+    if not unmatched:
+        return []
+    have = {x["book_id"] for x in asked_books}
+    out = []
+    for b in other_form:
+        if ((b.get("language") or "ar").strip() or "ar") == page:
+            continue
+        cand = set()
+        for a in _book_author_ids42(b["book_id"]):
+            cand |= authors.book_ids(a)
+        try:
+            rec_b = authors.lookup(b.get("author") or "")
+        except Exception:  # noqa: BLE001
+            rec_b = None
+        for m in unmatched:
+            mw = {strip_al(w) for w in normalize(re.sub(r"[^\w\s]", " ", m)).split() if len(strip_al(w)) >= 4} - {"روايه", "كتاب"}
+            mw |= {w[1:] for w in mw if w.startswith("و") and len(w) > 4}
+            if not mw:
+                continue
+            for i, x in sorted(all_books.items()):
+                if (i in have or i == b["book_id"] or i in {y["book_id"] for y in out} or not is_available(x)
+                        or ((x.get("language") or "ar").strip() or "ar") != page):
+                    continue
+                tw = {strip_al(w) for w in normalize(re.sub(r"[^\w\s]", " ", x.get("title") or "")).split()}
+                tw |= {w[1:] for w in tw if w.startswith("و") and len(w) > 4}
+                if not (mw & tw):
+                    continue
+                same = i in cand or " ".join(normalize(x.get("author") or "").split()) == " ".join(normalize(b.get("author") or "").split())
+                if not same and rec_b:
+                    try:
+                        rec_x = authors.lookup(x.get("author") or "")
+                    except Exception:  # noqa: BLE001
+                        rec_x = None
+                    same = bool(rec_x) and rec_x["author_id"] == rec_b["author_id"]
+                if same:
+                    out.append(x)
+    return out[:2]
+
+
+def shown_author42(author_request, last_ids, all_books):
+    """QADFIX42 (case 18.2): the author asked for (works) is the record whose books the last answer showed -> that record's name, else None."""
+    if not last_ids or (author_request or {}).get("mode") not in ("works", "both"):
+        return None
+    names = [author_request.get("full_name"), author_request.get("name_as_written")] + list(author_request.get("aliases") or [])
+    rec = None
+    for n in names:
+        if isinstance(n, str) and n.strip():
+            try:
+                rec = authors.lookup(n)
+            except Exception:  # noqa: BLE001
+                rec = None
+            if rec:
+                break
+    if not rec:
+        return None
+    try:
+        ids = authors.book_ids(rec["author_id"])
+    except Exception:  # noqa: BLE001
+        ids = set()
+    spell = [n for n in authors.names_of(rec) if n]
+    if any(i in ids or any(author_matches(s, (all_books.get(i) or {}).get("author")) for s in spell) for i in last_ids):
+        return rec["name_ar"]
+    return None
+
+
+def series_word42(message, names=()):
+    """QADFIX42 (case 49.1): «عندكم سلسلة جورج حقت ستيفن هوكينغ كلها؟» / «قصص جورج لستيفن هوكينج» -> «جورج»; «سلسلة كتب للأطفال» -> None;
+    a word of the author's own name (`names`: «قصص ستيفن هوكينغ») is no series."""
+    t = " ".join(normalize(re.sub(r"[؟?!.،,«»()]", " ", message or "")).split()).lower()
+    m = _SERIES42.search(t)
+    w = (m.group(1) or m.group(2)) if m else None
+    if not w or w in _SERIES_GENERIC42 or strip_al(w) in _SERIES_GENERIC42:
+        return None
+    w = strip_al(w) if len(strip_al(w)) >= 3 else w
+    _nw = {strip_al(x) for n in names if isinstance(n, str) for x in normalize(n).lower().split()}
+    if w in _nw or (w.startswith("ل") and w[1:] in _nw):
+        return None
+    return w
+
+
+def _author_names42(author_request):
+    ar = author_request or {}
+    return [ar.get("name_as_written"), ar.get("full_name")] + list(ar.get("aliases") or [])
+
+
+# QADFIX46 (QAD 2026-11-21 cases 3.1 / 11.1, grave): the visitor's message may be nothing but an author request whatever the interpreter
+# read («عندكم لكامو؟»، "Got any Dostoevsky?", "the Brontë sisters at all?"): the words left once the names are taken out are only these
+_AUTHOR_FILLER46 = {normalize(w) for w in """
+do does you your we have has got any anything something some stock stocked carry sell books book novels novel works stories titles
+by the a an of in english arabic copies copy only please if them all at there is are what whats which else more also too then
+then i want would like looking for need show me give one ones own written their his her but possible preferably prefer rather
+version versions edition editions language they just
+عندكم عندك عندكو فيه في فى شي شيء اي أي ابي ابغى ابغي أبي أبغى ودي اريد أريد ممكن لو سمحت كتب كتاب روايات رواية قصص اعمال أعمال مؤلفات
+له لها لهم متوفر متوفرة موجود موجودة وش ايش هل من تأليف تاليف للكاتب الكاتب للمؤلف المؤلف بالانجليزي بالإنجليزي بالعربي انجليزي
+عربي نسخة نسخه نسخ بس فقط طيب يا منار شو حق حقت حقين اللي الي كل جميع الانجليزيه الإنجليزية انجليزيه إنجليزية الانقليزيه انقليزي
+بالانقليزي لغه لغة باللغه طبعه طبعة ولو لو عادي يكون تكون""".split()}
+_ABOUT_CUE46 = re.compile(r"(?:^| )(?:عن|حول|بخصوص|about|biography of|life of|سيره|سيرة)(?: |$)")
+
+
+def _request_ids46(ar):
+    """The author records the interpreter's request names (each joined name: «X أو Y», "X or Y")."""
+    ids = set()
+    for n in [(ar or {}).get("name_as_written"), (ar or {}).get("full_name")]:
+        for part in author_flow._JOINERS.split(str(n or "")):
+            part = part.strip(" ؟?!.")
+            if not part:
+                continue
+            try:
+                rec = authors.lookup(part) or author_flow.latin_family42(part, authors)
+            except Exception:  # noqa: BLE001
+                rec = None
+            if rec:
+                ids.add(rec["author_id"])
+            else:
+                ids |= {r["author_id"] for r, k in author_flow.latin_family_all44(part, authors) if k}
+    return ids
+
+
+# QADFIX50 (cases 32.1–32.2): a verb describing the subject («روبوتات تحس وتحب»، «آلة تفكر»، «كائنات تعيش في البحر») is no subject of its own:
+# (verb stems, the nouns the interpreter makes of them)
+_VERB_TOPIC50 = [
+    ({"حب", "حبون", "حبين", "حبه", "حبها", "حبهم", "حبوا", "حبو"}, {"حب", "محبه", "حبه", "غرام", "عشق", "رومانسيه"}),
+    ({"حس", "حسون", "حسين", "شعر", "شعرون", "شعرين", "حسو", "حسوا"}, {"مشاعر", "شعور", "احساس", "احاسيس", "عواطف", "عاطفه", "وجدان"}),
+    ({"عيش", "عيشون", "عيشين"}, {"عيش", "حياه", "معيشه"}),
+    ({"فكر", "فكرون", "فكرين"}, {"تفكير", "فكر"}),
+    ({"حلم", "حلمون", "حلمين"}, {"حلم", "احلام"}),
+]
+_EN_VERB50 = [({"love", "loves", "loving"}, {"love", "romance"}), ({"feel", "feels", "feeling"}, {"feelings", "emotions", "emotion"})]
+
+
+def verb_topic50(topic, user_messages):
+    """QADFIX50: the interpreter's subject («الحب»، «المشاعر») is only a verb of the visitor's («تحب»، «تحس») describing another subject:
+    a noun of it is said in none of his messages, a verb of it is."""
+    tw = [strip_al(w) for w in normalize(str(topic or "")).lower().split() if w not in ("و", "and", "the")]
+    if not tw:
+        return False
+    words = [w for t in user_messages for w in normalize(re.sub(r"[؟?!.،,«»()]", " ", t or "")).lower().split()]
+
+    def _forms(w):
+        out = {w, strip_al(w)}
+        for p in ("و", "ف", "ب", "ل", "ال", "وال", "بال", "لل"):
+            if w.startswith(p) and len(w) - len(p) >= 2:
+                out |= {w[len(p):], strip_al(w[len(p):])}
+        return out
+    for verbs, nouns in _VERB_TOPIC50:
+        if not all(w in nouns for w in tw):
+            continue
+        noun_said = any(f in nouns for w in words for f in _forms(w))
+        verb_said = any(len(f) >= 3 and f[0] in "تين" and f[1:] in verbs for w in words for f in _forms(w) | {w[1:] if w[:1] in "وف" else w})
+        return verb_said and not noun_said
+    _en = " " + " ".join(words) + " "
+    for verbs, nouns in _EN_VERB50:
+        if all(w in nouns for w in tw):
+            _v = re.search(r" (?:that|who|which|can|could|to|and) (?:love|feel) |" + "|".join(" " + v + " " for v in verbs if v.endswith(("s", "ing"))), _en)
+            _n = re.search(r" love (?:story|stories|novel|novels) | about (?:love|feelings|emotions) | romance | romantic | in love "
+                           r"| feelings | emotions ", _en)
+            return bool(_v) and not _n
+    return False
+
+
+_SCHOOL51 = {normalize(w) for w in ("مدرسه المدرسه مدارس المدارس مدرسي المدرسي مدرسيه المدرسيه ثانويه الثانويه ثانوي الثانوي متوسطه "
+                                     "المتوسطه حياه الحياه عن في school schools high highschool life").split()}
+_SCHOOL_CORE51 = {normalize(w) for w in "مدرسه المدرسه مدارس المدارس مدرسي المدرسي مدرسيه المدرسيه ثانويه الثانويه school schools highschool".split()}
+
+
+def school_frame51(phrase):
+    """QADFIX51 (case 36.2): the subject is school life itself («المدرسة»، «الحياة المدرسية»، "high school")."""
+    ws = normalize(re.sub(r"[؟?!.،,\-]", " ", str(phrase or ""))).lower().split()
+    return bool(ws) and set(ws) <= _SCHOOL51 and bool(set(ws) & _SCHOOL_CORE51)
+
+
+
+# QADFIX52 (QAD 2026-11-27 case 3.1, grave; returned from QADFIX51 36.2): «بنت اخوي في ثاني متوسط تدور قصص عن يوميات الطالبات والصحبة في
+# المدرسة» → «مدرسة الحمقى» (an adult experimental novel) and «مسيو إبراهيم», while Wonder, Anna and the French Kiss and One of Us Is Lying
+# stand on the young shelves: school_frame51 kept adult novels as «stories», and «يوميات الطالبات» was no school word. School life — the
+# school, its pupils, a class — for a reader of school age is looked for on the young readers' and children's shelves first
+_SCHOOL52 = _SCHOOL51 | {normalize(w) for w in ("يوميات اليوميات حياة طالب طالبه طالبات الطالب الطالبه الطالبات طلاب الطلاب طلبه الطلبه تلاميذ "
+                                                  "التلاميذ تلميذ تلميذه التلميذ صف الصف فصل الفصل الدراسي دراسي دراسيه الدراسيه صحبه الصحبه "
+                                                  "بنات البنات اولاد الاولاد داخليه الداخليه زميلات زملاء صاحبات الصاحبات students student pupils class classroom days diaries middle grade boarding friends").split()}
+_SCHOOL_CORE52 = _SCHOOL_CORE51 | {normalize(w) for w in ("طالب طالبه طالبات الطالب الطالبه الطالبات طلاب الطلاب طلبه الطلبه تلاميذ التلاميذ "
+                                                            "تلميذ تلميذه التلميذ students student pupils classroom").split()}
+_SCHOOL_REC52 = re.compile(r"(?:^| )(?:school|schools|high-school|highschool|boarding-school|middle-school|middle-grade|classroom|students?)(?= |$)"
+                           r"|(?:^| )[وبلف]?(?:ال)?(?:مدرسه|مدارس|مدرسي|مدرسيه|ثانويه|طالب|طالبه|طالبات|طلاب|تلاميذ|تلميذ|تلميذه|زملاء الدراسه)(?= |$)")
+
+
+# QADFIX53 (QAD 2026-11-28 case 3.1; the table's «الفصل والأصحاب»): the friends of a school story in their other words
+_FRIENDS53 = {normalize(w) for w in ("اصحاب الاصحاب أصحاب الأصحاب ربع ربعه ربعها اصدقاء الاصدقاء أصدقاء الأصدقاء صديقات الصديقات صداقه الصداقه "
+                                      "شله الشله زملائه زميلاتها زملاء زميلات رفاق الرفاق صحبه الصحبه صاحبات الصاحبات friends").split()}
+_SCHOOL52 |= _FRIENDS53
+
+
+def school_frame52(phrase):
+    """QADFIX52 (case 3.1): school life said in any of its words («يوميات الطالبات»، «الحياة المدرسية»، «الصحبة في المدرسة»، "middle school
+    students")."""
+    if school_frame51(phrase):
+        return True
+    ws = normalize(re.sub(r"[؟?!.،,\-]", " ", str(phrase or ""))).lower().split()
+    # (QADFIX53: «الطلاب والفصل»، «المدرسة والصاحبات» — a word with «و» in front is that word)
+    ws = [w[1:] if w not in _SCHOOL52 and w[:1] == "و" and w[1:] in _SCHOOL52 else w for w in ws]
+    # (QADFIX53: «الفصل» / «الصف» is a class only beside the friends of it — «الفصل والأصحاب»; alone it may be a chapter or a season)
+    _class53 = bool(set(ws) & {"فصل", "الفصل", "صف", "الصف"}) and bool(set(ws) & _FRIENDS53)
+    return bool(ws) and set(ws) <= _SCHOOL52 and (bool(set(ws) & _SCHOOL_CORE52) or _class53)
+
+
+def school_record52(book):
+    """QADFIX52: the book's own record speaks of school life (its keywords, title or summary)."""
+    txt = " ".join(str(book.get(k) or "") for k in ("keywords", "title", "summary", "hook", "subjects"))
+    return bool(_SCHOOL_REC52.search(" " + " ".join(normalize(re.sub(r"[\[\]\"(),.،:؛!?؟«»]", " ", txt)).lower().split()) + " "))
+
+
+# QADFIX53 (QAD 2026-11-28 cases 14.1–14.2, grave; the third return of the school family: QADFIX51 36.2 → QADFIX52 3.1 → today). Why it came
+# back: each fix taught the code more school WORDS, while the books kept coming in by the wrong door — (1) the adult novels that matched
+# the subject were still appended after the young readers' school books (Törless came first in the reply), (2) a knowledge book on the
+# children's shelf («8 جامعات عربية ومدارس للعلم والترجمة», «كتاب معرفي») and a book of «أحداث ثانوية» (minor events) counted as school
+# stories, (3) the second look's «وبدون محتوى للكبار» turned the girl into a grown-up reader. The root fix is on the reader, not the words:
+# a reader of school age gets age-fitting books first on every request (young_first53 below), a school story for her is a STORY on the
+# young readers' / children's shelves whose record speaks of school (school_story53), the adult novels are not offered beside those, and
+# «بدون محتوى كبار» keeps every adult-shelf book out (the clean path, the reader kept)
+_SCHOOL_REC53 = re.compile(r"(?:^| )(?:school|schools|high-school|highschool|boarding-school|middle-school|classroom|students?)(?= |$)"
+                           r"|(?:^| )[وبلف]?(?:ال)?(?:مدرسه|مدارس|مدرسي|مدرسيه|طالب|طالبه|طالبات|طلاب|تلاميذ|تلميذ|تلميذه|زملاء الدراسه)(?= |$)"
+                           r"|(?:^| )[وبلف]?(?:ال)?(?:مدرسه|مدارس) (?:ال)?(?:ثانويه|متوسطه|ابتدائيه|داخليه)(?= |$)"
+                           r"|(?:^| )[وبلف]?(?:بال|في ال|ال)(?:ثانويه|متوسطه)(?= |$)|(?:^| )(?:الصف|فصل) (?:ال)?(?:دراسي|اول|ثاني|ثالث|رابع|خامس|سادس)")
+_NONSTORY_GENRES53 = {"فكر", "تاريخ", "سيرة ذاتية", "علم نفس", "تطوير ذاتي", "دين", "علوم", "مقالات ونصوص", "أدب رحلات", "أعمال",
+                      "نقد أدبي", "فنون وسينما", "علم اجتماع", "شعر"}
+_NONSTORY_SUM53 = re.compile(r"(?:^| )(?:كتاب|سلسله|موسوعه|دليل) (?:معرفي|تعليمي|علمي|تربوي|ارشادي|انشطه|معلومات|مرجعي)"
+                             r"|(?:^| )(?:موسوعه|كراسه|كراسة|انشطه وتمارين|تمارين|رسائل قصيره)(?: |$)|(?:^| )(?:يعرف|يعرّف|تعرف) (?:ب|القارئ|الطفل|الاطفال)"
+                             r"|(?:^| )(?:non-fiction|nonfiction|reference|textbook|workbook)(?: |$)")
+
+
+def school_record53(book):
+    """QADFIX53: the record speaks of school life — «ثانوية» alone (minor, «أحداث ثانوية») no longer counts, only «الثانوية / مدرسة
+    ثانوية / بالثانوية»."""
+    txt = " ".join(str(book.get(k) or "") for k in ("keywords", "title", "summary", "hook", "subjects"))
+    return bool(_SCHOOL_REC53.search(" " + " ".join(normalize(re.sub(r"[\[\]\"(),.،:؛!?؟«»]", " ", txt)).lower().split()) + " "))
+
+
+def story53(book):
+    """QADFIX53: the book is a story (a novel, short stories, a comic, a children's tale), not a knowledge / history / reference book:
+    its genre, and on the children's shelves the first words of its summary («كتاب معرفي لليافعين يعرّف بـ…»)."""
+    if (book.get("genre") or "").strip() in _NONSTORY_GENRES53:
+        return False
+    s = " ".join(normalize(re.sub(r"[\[\]\"(),.،:؛!?؟«»]", " ", str(book.get("summary") or "")[:220])).lower().split())
+    return not _NONSTORY_SUM53.search(" " + s + " ")
+
+
+def school_story53(book):
+    """QADFIX53: a school story — a story whose own record speaks of school life."""
+    return story53(book) and school_record53(book)
+
+
+_SA_PRON53 = re.compile(r"(?:^| )(?:لها|له|لهم|عنده|عندها|كتبها|كتبه|كتبتها|كتبته|من كتبها|من كتبه|من كتبه|her|his|by her|by him|of hers|of his)(?: |$)")
+
+
+def short_author_asked53(text, messages, author_request, all_books):
+    """QADFIX53 (case 23.2): «وش أقصر وحدة لها؟» / «أطول رواية له» right after one author's books -> that author's name (the order is then
+    over all of that author's books in stock), else None. «أقصر وحدة من هذول» / «أيهم أقصر» stay among the ones shown."""
+    t = " ".join(normalize(re.sub(r"[؟?!.،,]", " ", text or "")).split()).lower()
+    if not ((chat_rules.shortest_asked(text) == "shortest" or chat_rules._SHORTEST.search(t) or chat_rules.longest_asked(text))
+            and _SA_PRON53.search(t)) or re.search(r"(?:^| )(?:هذول|هذولي|هذي|هذا|هذين|هذان|المعروض|المعروضه|ايهم|اي واحد|بينهم|these|those|of them)(?: |$)", t):
+        return None
+    last_ids = []
+    for m in reversed(messages[:-1]):
+        if isinstance(m, dict) and m.get("role") == "assistant":
+            last_ids = [i for i in (m.get("book_ids") or []) if i in all_books]
+            break
+    names = [author_flow.display(all_books[i].get("author")) for i in last_ids]
+    main = max(set(names), key=names.count) if names else None
+    fn = str((author_request or {}).get("full_name") or (author_request or {}).get("name_as_written") or "").strip()
+    if not fn:
+        return None   # «وأقصر كتاب لها؟» about a daughter after her books: no author was named, the order stays on what was shown
+    if main and names.count(main) * 3 >= len(names) * 2 and (
+            author_matches(fn, all_books[last_ids[names.index(main)]].get("author") or main)
+            # (the visitor's own spelling «اليف شفق» of the author whose books were shown: QADFIX42's record check)
+            or shown_author42(dict(author_request or {}, mode="works"), last_ids, all_books)):
+        return main
+    return fn if not last_ids else None
+
+
+def _clean_wish53(user_messages, pprefs):
+    """QADFIX53: the visitor asked for nothing adult for the young reader («بدون محتوى كبار»، «يناسب عمرها»; QADFIX26 CLEAN_YOUNG)."""
+    return CLEAN_YOUNG in (pprefs.get("avoid") or ()) or any(_CLEAN_WISH.search(" ".join(normalize(t).split())) for t in user_messages[-2:])
+
+
+def school_age53(reader_age, audience, user_messages=()):
+    """QADFIX53: the reader is of school age — an age of 17 or less, a school year said («ثالث متوسط»، «بالثانوي»), or a child / a
+    teenager read."""
+    if reader_age is not None:
+        return reader_age <= 17
+    if audience in ("children", "young_adult"):
+        return True
+    return any(chat_rules.grade_ages(t) or re.search(r"(?:^| )(?:بال|في ال|ب)(?:ثانوي|متوسط|ابتدائي)(?:ه)?(?: |$)", " ".join(normalize(t).split()))
+               for t in user_messages)
+
+# QADFIX52 (QAD 2026-11-27 cases 35.3–35.4, grave; the QADFIX25 49.1 / QADFIX51 26.1 family): «لا ابيها تاريخية فعلًا، تدور في زمن قديم» →
+# «طيب فترة أقرب عادي» → «ما لقيت» twice, no card, while Matrix, A Gentleman in Moscow, The Remains of the Day, Rules of Civility (English,
+# historical, 73.95) are in stock: «زمن قديم / فترة تاريخية أقرب» stayed a subject and emptied the candidates. A time said only relatively
+# («زمن قديم»، «أيام زمان»، «فترة أقرب / أحدث»، «عصور قديمة»، «قديمة»، "an older period", "long ago") is when the story happens — an order /
+# era wish, never a subject; «كتاب عن الزمن»، «العصور الوسطى»، «العصر العباسي» stay subjects
+_ERA_NOUN52 = {normalize(w) for w in ("زمن الزمن ازمنه الازمنه أزمنة الأزمنة زمان الزمان ايام الايام أيام الأيام عصر العصر عصور العصور حقبه الحقبه "
+                                       "حقب الحقب فتره الفتره فترات الفترات وقت الوقت").split()}
+_ERA_OLD52 = {normalize(w) for w in ("قديم قديمه القديم القديمه قديمة القديمة قديمين اقدم الاقدم أقدم الأقدم غابر غابره الغابر الغابره سحيق السحيق "
+                                      "سحيقه بعيد بعيده البعيد البعيده ابعد أبعد الماضي ماضي ماضيه مضى زمان اول أول اولى قدام").split()}
+_ERA_NEW52 = {normalize(w) for w in ("اقرب أقرب الاقرب الأقرب احدث أحدث الاحدث الأحدث حديث حديثه الحديث الحديثه قريب قريبه القريب القريبه "
+                                      "معاصر معاصره المعاصر المعاصره").split()}
+_ERA_FILL52 = {normalize(w) for w in ("في تدور تكون يكون تصير صارت من عن ب بال شوي شوية شويه نوعا نوعًا تاريخيه التاريخيه تاريخي التاريخي "
+                                       "تاريخية التاريخية عادي مو بس قليلا قليلًا اكثر أكثر نسبيا").split()}
+_ERA_EN52 = re.compile(r"^(?:(?:set )?(?:in |from )?(?:an? |the )?)?(?:(?:older|old|ancient|olden|earlier|bygone|distant|past)"
+                       r" (?:period|era|times?|days|age|ages|past)|long ago|the past|(?:a )?(?:more )?(?:recent|modern|later|newer|closer)"
+                       r" (?:period|era|times?|age)|(?:a )?(?:more )?recent historical period|an? older historical period)$")
+
+
+# QADFIX52 (case 30.1): the Oscars / Academy Awards — a film's prize, which our records do not hold
+_FILM_AWARD52 = re.compile(r"(?:^| )[وبلف]?(?:ال)?(?:اوسكار|اوسكارات|اوسكر)(?= |$)|(?:^| )(?:oscar|oscars|academy awards?)(?= |$)")
+
+_CUISINE52 = re.compile(r"(?:^| )[وبلف]?(?:ال|لل)?(?:طبخ|مطبخ|مطابخ|اكل|اكلات|اطباق|طبق|وصفات|وصفه|طعام|اطعمه|ماكولات|حلويات|طهي)"
+                        r" (?:ال)?[^ ]+(?:ي|يه|يين)(?= |$)|(?:^| )[a-z]+ (?:cuisine|cooking|food|recipes|dishes)(?= |$)")
+_WRITER52 = re.compile(r"(?:^| )[وبل]?(?:ال|لل)?(?:كاتب|كاتبه|كتاب|كاتبات|مؤلف|مؤلفه|مؤلفين|اديب|اديبه|روائي|روائيه|شاعر|شاعره)(?= )"
+                       r"|(?:^| )(?:writer|writers|author|authors|novelist)(?= |$)")
+
+
+def cuisine_country52(text):
+    """QADFIX52 (case 9.2): the message names a cuisine by its country («الطبخ السعودي»، "Moroccan cooking") and no writer of it."""
+    t = " " + " ".join(normalize(re.sub(r"[؟?!.،,]", " ", str(text or ""))).lower().split()) + " "
+    return bool(_CUISINE52.search(t)) and not _WRITER52.search(t.replace(" كتاب وصفات ", " ").replace(" كتب وصفات ", " ")
+                                                                 .replace(" كتاب ", " ").replace(" كتب ", " "))
+
+
+# QADFIX52 (QAD 2026-11-27 case 40.2, medium): «وشي عن قصص الأنبياء لنفس العمر؟» after a children's book → «تبي كتب دين للطفل ولا للكبار؟»: «لنفس
+# العمر / له / لها / لعمره» keeps the child already spoken of
+_SAME_AGE52 = re.compile(r" (?:ل|ب|في )?نفس (?:ال)?(?:عمر|سن|فئه|مرحله)| لنفس الطفل | للطفل نفسه | (?:لعمره|لعمرها|لسنه|لسنها|لعمرهم|لعمر) "
+                         r"| (?:له|لها|لهم|لولدي|لبنتي|للولد|للبنت|لاطفالي|لعياله|لعيالي|للطفل|للطفله) | same age | for (?:him|her|them|the (?:kid|child|kids))(?= )")
+
+
+# QADFIX52 (case 39.1): a teenager said — the age chips are a teenager's
+_TEEN52 = re.compile(r" [وبل]?(?:ال|لل)?(?:مراهق|مراهقه|مراهقين|مراهقات|مراهقتي|مراهقي) | teen | teens | teenage | teenager | teenaged ")
+
+
+# QADFIX52 (case 31.3): «عن نفس الموضوع»، "on the same subject"
+_SAME_SUBJ52 = re.compile(r" (?:عن |في |ب)?(?:نفس|ذات) (?:ال)?(?:موضوع|فكره|قصه|حدث|مجال|محور|شي|شيء) | (?:عن |في )?(?:الموضوع|الحدث) (?:نفسه|ذاته) "
+                          r"| (?:on|about) (?:the )?same (?:subject|topic|theme|event) ")
+
+
+def era_rel52(phrase):
+    """QADFIX52: "old" / "recent" when the phrase only says when the story happens, relatively («زمن قديم»، «فترة أقرب»، «أيام زمان»، "an
+    older period"); None for a subject («الزمن»، «العصور الوسطى»، «العصر العباسي»، «تاريخ الزمن»)."""
+    raw = " ".join(re.sub(r"[؟?!.،,\-]", " ", str(phrase or "")).lower().split())
+    if _ERA_EN52.search(raw):
+        return "recent" if re.search(r"recent|modern|later|newer|closer", raw) else "old"
+    ws = normalize(raw).split()
+    if not ws:
+        return None
+    old = [w for w in ws if w in _ERA_OLD52 or strip_al(w) in _ERA_OLD52]
+    new = [w for w in ws if w in _ERA_NEW52 or strip_al(w) in _ERA_NEW52]
+    noun = [w for w in ws if w in _ERA_NOUN52 or strip_al(w) in _ERA_NOUN52]
+    rest = [w for w in ws if w not in old and w not in new and w not in noun and w not in _ERA_FILL52 and strip_al(w) not in _ERA_FILL52]
+    if rest or not (old or new):
+        return None
+    if not noun and not (len(ws) == 1 and ws[0] in {normalize("قديمة"), normalize("قديمه"), normalize("زمان"), normalize("القديمة")}):
+        return None   # «قديمة» alone, «زمان» alone; otherwise a noun of time is needed («أقرب» alone is no era)
+    return "recent" if new and not old else "old"
+
+
+# QADFIX51 (QAD 2026-11-26 case 5.1, grave; the QADFIX50 32 family): an artificial mind named in a story request governs its kind (science
+# fiction), and the people it lives with or the feelings it learns («يعيش مع عائلة»، «يتعلم يحبهم»، "lives with a family") describe it —
+# no subject of their own
+_AI_CONTEXT51 = {normalize(w) for w in ("عائله العائله اسره الاسره عيله العيله بيت البيت اطفال الاطفال ناس الناس بشر البشر انسان الانسان "
+                                        "انسانيه الانسانيه حب الحب مشاعر المشاعر family families home humans people humanity love feelings").split()}
+_AI_WITH51 = re.compile(r"(?:^| )(?:مع|عند|وسط|لدى|بين|عندهم|معهم|ويا|with|among|alongside)(?: [^ ]+)? ?$")
+
+
+def ai_context51(topic, user_messages):
+    """QADFIX51 (case 5.1): with an artificial mind named in the visitor's message, «العائلة» said after «يعيش مع / عند / وسط» (or a feeling
+    after its verb) only describes the mind's life. «رواية عن عائلة وروبوت» keeps the family («عن» before it)."""
+    tw = [w for w in normalize(str(topic or "")).lower().split() if w not in ("و", "and", "the")]
+    if not tw or not all(w in _AI_CONTEXT51 or strip_al(w) in _AI_CONTEXT51 for w in tw):
+        return False
+    for m in reversed(user_messages or []):
+        if not topics.ai_said51(m):
+            continue
+        t = " " + " ".join(normalize(re.sub(r"[؟?!.،,«»()]", " ", m or "")).lower().split()) + " "
+        for w in tw:
+            _s = strip_al(w)
+            _rx = (re.escape(_s[:-1]) + r"(?:ه|ت\S{0,2})") if _s.endswith("ه") else (re.escape(_s) + r"(?:ه|هم|ها)?")
+            for k in re.finditer(r" [وبل]?(?:ال)?" + _rx + " ", t):
+                before = t[:k.start()]
+                if re.search(r"(?:^| )(?:عن|حول|about)(?: [^ ]+)? ?$", before):
+                    return False
+                if _AI_WITH51.search(before):
+                    return True
+        return verb_topic50(topic, [m])
+    return False
+
+
+_STAR_SUBJ51 = {normalize(w) for w in "نجوم النجوم نجم السماء سماء الفلك فلك مراقبه رصد تامل مطالعه مشاهده stars star sky stargazing "
+                "astronomy".split()}
+_STAR_ACT51 = re.compile(r"(?:^| )(?:[وف]?(?:يطالع|تطالع|يتامل|تتامل|يراقب|تراقب|يرصد|ترصد|يناظر|تناظر|يشوف|تشوف|نطالع|اطالع|اراقب|ارصد)"
+                         r"|(?:ال)?(?:مراقبه|رصد|تامل|مطالعه|مشاهده|مراقبة))(?: [^ ]+)? (?:ال)?(?:نجوم|سماء|كواكب|نجم)(?= |$)"
+                         r"|stargaz\S*|(?:watch|watches|watching|looks? at|looking at|gaz\S+ at) the (?:stars|night sky|sky)")
+
+
+def stargazing51(phrase, user_messages):
+    """QADFIX51 (case 31.1): a wish for the stars or the sky while the visitor speaks of watching them («يطالع النجوم»، «رصد النجوم»،
+    "stargazing") is astronomy. «رواية عن النجوم» / «نجوم الكرة» stay as said."""
+    ws = normalize(re.sub(r"[؟?!.،,]", " ", str(phrase or ""))).lower().split()
+    if not ws or not set(ws) <= _STAR_SUBJ51 | {"و", "عن", "في"} or set(ws) <= {normalize("الفلك"), normalize("فلك")}:
+        return False
+    return any(_STAR_ACT51.search(" " + " ".join(normalize(re.sub(r"[؟?!.،,]", " ", m or "")).lower().split()) + " ")
+               for m in (user_messages or [])[-2:])
+
+
+_COUNTED50 = re.compile(r"(?:^| )(\d{1,3}) ?(?:[a-z]+ )?(?:كتاب|كتابا|كتب|روايه|روايات|روايتين|عنوان|عنوانا|عناوين|فائز|فائزه|فائزا|books?|novels?|titles?|winners?)(?: |$)")
+
+
+_ALL_WINNERS51 = re.compile(r"(?:^| )(?:من |بين |في )?(?:كل|جميع) (?:ال)?(?:فايزين|فائزين|فايزات|فائزات|كتب|روايات|عناوين|اللي فازت|اللي فازو|الي فازت)"
+                            r"|(?:^| )(?:كلهم|كلها|كلهن|جميعهم|جميعها)(?: |$)"
+                            r"|(?:^| )(?:مو|مب|مش|ليس) (?:بس|فقط) (?:هذولي|هذول|هذولا|هذي|هذا|هذوله|الكتابين|الثنتين|الاثنين|اللي عرضت\S*|اللي ذكرت\S*)(?: |$)"
+                            r"|all (?:the |of the )?(?:winners|winning books|books that won)|all of them|(?:not|n t) just (?:these|those|the two|them)"
+                            r"|out of (?:all|every)|(?:of|among) (?:all|every) (?:the )?(?:winners|books)")
+
+
+def all_winners51(text):
+    """QADFIX51 (cases 4.2–4.3): «من كل الفايزين»، «كلهم»، «مو بس هذولي»، "all the winners", "not just these" — the order asked is over every
+    book of the prize, not the ones shown."""
+    return bool(_ALL_WINNERS51.search(" " + " ".join(normalize(re.sub(r"[؟?!.،,]", " ", text or "")).lower().split()) + " "))
+
+
+def counted_more50(messages, shown_ids):
+    """QADFIX50 (case 10.3): our latest reply said a count of books larger than the books it showed («عندنا ١٢ كتابًا فاز…»)."""
+    last = next((m for m in reversed(messages or []) if isinstance(m, dict) and m.get("role") == "assistant"), None)
+    if not last:
+        return False
+    t = " ".join(normalize(re.sub(r"[؟?!.,،«»();:]", " ", str(last.get("content") or ""))).lower().split())
+    ns = [int(n) for n in _COUNTED50.findall(t)]
+    return bool(ns) and max(ns) > max(len(shown_ids or []), len(last.get("book_ids") or []))
+
+
+_UNSAID_SKIP50 = {normalize(w) for w in "الادب الأدب ادب العربي العربية عربي الرواية الروايه الشعر شعر الكاتب الكاتبة الشاعر الشاعرة "
+                  "عميد امير أمير سيدة سيده the of and von van de la le el al bin ibn".split()}
+
+
+def author_unsaid50(messages, author_request, it, all_books):
+    """QADFIX50 (QAD 2026-11-25 case 10.1, grave): True when the interpreter's author request names a person the conversation never
+    named: no spelling / alias (a title of honour excepted) / word of his name, nor a near typing of one, in the visitor's messages or in
+    our replies, no book of his shown or named. A request carried from earlier words, a typo the interpreter mended («دستيوفسكي»), a
+    family name alone («لماركيز») or a book of his named («اولاد حارتنا») all stay."""
+    ar = author_request or {}
+    if ar.get("mode") not in ("works", "both") or ar.get("bare_name") or it.get("mentioned_titles") or it.get("references"):
+        return False   # (a title named — in stock or not — may be where the interpreter read its author from)
+    names = [n for n in _author_names42(ar) if isinstance(n, str) and n.strip()]
+    if not names:
+        return False
+    _known, _works = False, []
+    for n in list(names):
+        for part in author_flow._JOINERS.split(n):
+            try:
+                r = authors.lookup(part.strip(" ؟?!.")) if part.strip(" ؟?!.") else None
+            except Exception:  # noqa: BLE001
+                r = None
+            if r:
+                _known = True
+                names += authors.names_of(r)
+                _works += [w for w in (r.get("known_for") or []) if isinstance(w, str)]
+                try:
+                    _works += [all_books[i].get("title") for i in authors.book_ids(r["author_id"]) if i in all_books]
+                except Exception:  # noqa: BLE001
+                    pass
+    if not _known:
+        return False   # a name our records do not hold («دستوفسكيات») is read from the visitor's own words elsewhere (QADFIX47)
+    _said50 = " " + " ".join(" ".join(normalize(re.sub(r"[؟?!.،,«»()]", " ", str(m.get("content") or ""))).lower().split()) for m in messages
+                             if isinstance(m, dict) and m.get("role") == "user") + " "
+    if re.search(r" (?:اللي|الي|الذي|التي|اللى) (?:كتب|كتبت|الف|الفت|ألف|ألفت|له|لها) "
+                 r"| (?:لل|ول|وال|بال|[وبل])?(?:ال)?(?:مؤلف|كاتب|كاتبه|صاحب|صاحبه|مؤلفه|اديب|اديبه|روائي|روائيه|شاعر|شاعره|عميد) "
+                 r"| who wrote | author of | writer of | the writer | the author | the poet | novelist | wrote ", _said50):
+        return False   # the visitor described the author («الكاتب الروسي اللي كتب …»، "the writer who wrote …"): the interpreter named him
+    try:
+        if any(author_flow.persons_named46(str(m.get("content") or ""), authors, strict=True)
+               for m in messages if isinstance(m, dict) and m.get("role") == "user"):
+            return False   # somebody is named in the visitor's words: the request is his (authors_named46 / carried_author47 read it)
+    except Exception:  # noqa: BLE001
+        pass
+    text = " " + " ".join(authors.key(str(m.get("content") or "")) for m in messages if isinstance(m, dict)) + " "
+    toks = text.split()
+    words = set(toks)
+    for n in names:   # a whole spelling or alias written (a title of honour too: «عميد الأدب العربي»)
+        k = authors.key(n) if isinstance(n, str) else ""
+        if k and (" " + k + " ") in text:
+            return False
+    _ttext = " " + chat_rules.title_key(" ".join(str(m.get("content") or "") for m in messages if isinstance(m, dict))) + " "
+    _ttext2 = " " + " ".join(strip_al(w) for w in _ttext.split()) + " "
+    for w in _works:   # a work of his named («اللي كتب الاخوة كرامازوف»، "who wrote The Count of Monte Cristo")
+        tk = chat_rules.title_key(w or "")
+        tk2 = " ".join(strip_al(x) for x in tk.split())
+        if tk and (len(tk.split()) >= 2 or len(tk) >= 6) and ((" " + tk + " ") in _ttext or (" " + tk2 + " ") in _ttext2):
+            return False
+    names = [n for n in names if isinstance(n, str) and n.strip() and not author_flow.epithet50(n)]
+    for n in names:
+        k = authors.key(n)
+        kw = k.split()
+        if len(k) >= 6 and len(kw) >= 2:
+            # the whole name in a near typing («طه حسن»، «نجيب محفظ»)
+            for i in range(len(toks) - len(kw) + 1):
+                win = " ".join(toks[i:i + len(kw)])
+                win = win[1:] if win[:1] in "لوب" and author_flow._lev(win[1:], k) < author_flow._lev(win, k) else win
+                if author_flow._lev(win, k) <= (1 if len(k) <= 8 else 2):
+                    return False
+        for w in kw:
+            if len(w) < 4 or w in _UNSAID_SKIP50 or normalize(w) in _UNSAID_SKIP50 or w in author_flow._COMMON_NAMES:
+                continue
+            wb = strip_al(w)
+            for u in words:
+                for f in {u} | {u[len(p):] for p in ("و", "ل", "ب", "لل", "ول", "ال", "بال", "وال") if u.startswith(p) and len(u) - len(p) >= 3}:
+                    fb = strip_al(f)
+                    if fb == wb or (len(wb) >= 5 and abs(len(fb) - len(wb)) <= 2 and author_flow._lev(fb, wb) <= (1 if len(wb) <= 6 else 2)):
+                        return False
+                    _sk = lambda x: re.sub(r"[اويى]", "", x)
+                    if len(wb) >= 6 and len(_sk(wb)) >= 4 and _sk(fb) == _sk(wb):
+                        return False   # the same letters but the long vowels («دستيوفسكي» ~ «دوستويفسكي»)
+    # a book of his shown before, or named now
+    _keys = {authors.key(n) for n in names}
+    shown = [i for m in messages if isinstance(m, dict) for i in (m.get("book_ids") or [])]
+    named = [b["book_id"] for t in (it.get("mentioned_titles") or []) if isinstance(t, str) for b in match_titles([t], all_books, max_rank=1)]
+    for bid in shown + named:
+        b = all_books.get(bid)
+        if b and any(k and k in authors.key(str(b.get("author") or "")) for k in _keys):
+            return False
+    return True
+
+
+def authors_named46(message, it, author_request, all_books, language="ar"):
+    """QADFIX46 (QAD 2026-11-21 cases 3.1 / 11.1, grave; the QADFIX42 6.1 → 44 1.1 → 45 2.1 family): the people named in the visitor's
+    own message (author_flow.persons_named46: full names, Latin / Arabic spellings, aliases, a family name alone, «لـX»، "X's", "the X
+    sisters", «أخوات X», "Charlotte or Emily Brontë") are the author request when the interpreter's request misses one of them or
+    names none («Hemingway or Camus» → name "", "the Brontë sisters" → «Brontë sisters»). -> the new request, or None (no change).
+    A request the interpreter did not make (mode none) is made only for a message that is an author request in its own words: the
+    name after «by / من تأليف / لـ», or nothing else in it but asking words («عندكم لكامو؟»، "Got any Dostoevsky?")."""
+    ar = dict(author_request or {})
+    mode = ar.get("mode")
+    asked = mode in ("works", "both", "similar")
+    if not asked and (mode not in (None, "", "none") or it.get("mentioned_titles")
+                      or it.get("intent") not in (None, "recommend", "clarify", "smalltalk", "off_topic")):
+        return None
+    try:
+        persons = author_flow.persons_named46(message, authors, strict=not asked,
+                                              title_count=lambda w: _title_word_count_of(w, all_books))
+    except Exception:  # noqa: BLE001
+        return None
+    if not persons:
+        return None
+    # a name inside a title of ours written in the message («كافكا على الشاطئ») is that book, not its author
+    _tk = [" " + authors.key(t) + " " for t in list(it.get("mentioned_titles") or []) + [b.get("title") for b in _fb_all_titles_named(message, all_books)]
+           if isinstance(t, str) and len(authors.key(t).split()) >= 2]
+    persons = [p for p in persons if not any(" " + p["said"] + " " in t for t in _tk)]
+    want = [p for p in persons if p["kind"] == "by" or (mode in ("similar", "both") and p["kind"] == "like")]
+    if not want:
+        return None
+    if not asked:
+        left = authors.key(re.sub(r"(?<=\w)[’'`]s\b", "", message))
+        for p in want:
+            left = (" " + left + " ").replace(" " + p["said"] + " ", " ")
+        _pre = ("ل", "و", "ب", "لل", "ول", "وب", "ال", "بال")
+        left = [w for w in left.split() if w not in _AUTHOR_FILLER46 and normalize(w) not in _AUTHOR_FILLER46
+                and not any(w == pre + s for p in want for s in [p["said"].split()[0]] for pre in _pre)
+                and not any(w.startswith(pre) and (w[len(pre):] in _AUTHOR_FILLER46 or w[len(pre):] in author_flow._GROUP46)
+                            for pre in _pre if len(w) - len(pre) >= 3)
+                and w not in author_flow._JOIN46 and w not in author_flow._GROUP46]
+        if (left and not any(p.get("by") for p in want)) or _ABOUT_CUE46.search(" " + authors.key(message) + " "):
+            return None
+    ids_now = _request_ids46(ar)
+    want_ids = {a for p in want for a in p["ids"]}
+    if asked and ids_now and want_ids <= ids_now:
+        return None   # the interpreter named them all
+    if asked and ids_now:
+        # the interpreter named one of them: another name is added only when asked with it («X or Y», «X ولا Y») or as an author
+        # («by Y», «لـY») — «كافكا على الشاطئ لموراكامي» is Murakami's book, not Kafka's
+        want = [p for p in want if set(p["ids"]) & ids_now or p.get("joined") or p.get("by")]
+        if {a for p in want for a in p["ids"]} <= ids_now:
+            return None
+    want_ids = {a for p in want for a in p["ids"]}
+    if len(want) == 1 and want[0]["ambiguous"]:
+        if asked and ids_now & want_ids:
+            return None
+        # «Dumas» / «برونتي» alone: the which-one question of QADFIX44 (a), never «what is the full name?»
+        said = next((w for w in re.split(r"[\s،,؟?!.]+", message) if authors.key(w) == want[0]["said"]), want[0]["said"])
+        return dict(ar, name_as_written=said, full_name="", aliases=[], mode=mode if asked else "works")
+    names = []
+    for p in want:
+        names += [n for n in author_flow.person_names46(p["ids"], authors, english=language == "en") if n not in names]
+    if not names:
+        return None
+    out = dict(ar, mode=mode if asked else "works", aliases=[])
+    if len(names) == 1:
+        out.update(name_as_written=names[0], full_name=names[0])
+    else:
+        out.update(name_as_written=(" or " if language == "en" else " أو ").join(names), full_name="")
+    return out
+
+
+# QADFIX47 (QAD 2026-11-22 cases 1.2–1.3, grave; the QADFIX42 6.1 → 44 1.1 → 45 2.1 → 46 3.1 / 11.1 family, the fifth time): after the
+# Brontë cards, "Which one is shorter, and how much is it?" and "I mean Jane Eyre and Wuthering Heights, which of them is shorter?" →
+# "What is the author's full name?" twice. The interpreter carried an author request from the turn before with a name the records do not
+# hold («Brontës», no full name), and the gate asked for the author again. The root, in two rules: (1) a question about the books just
+# shown (which one / shorter / longer / cheaper / its price / its pages, or their titles named) never goes through the author gate; (2) an
+# author request carried from an earlier message (nobody named in this one) is read from the visitor's own earlier words
+# (author_flow.persons_named46 on them, latest first) — once his books were shown it is never asked again.
+_SHOWN_ASK47 = re.compile(
+    r"(?:^| )(?:which (?:one|ones|of (?:them|those|these|the two|both|the)|is|are|would|should|do|book|novel)|either (?:one|of them)"
+    r"|the (?:first|second|other|last|shorter|longer|cheaper) one|how much (?:is|are|does|do|for)|how many pages|what(?:s| is| are) the (?:price|prices|page)"
+    r"|(?:the|their|its|each) (?:price|prices|cost|length|page count|pages)|price of|cost of|is shorter|is longer|is cheaper|is thinner"
+    r"|ايهم|ايها|ايهن|ايهما|اي واحد|اي وحده|اي وحدة|اي واحده|مين فيهم|مين منهم|مين فيهن|مين منهن|اي منهم|اي منها|انهي|وش الفرق|ايش الفرق"
+    r"|الفرق بينهم|الفرق بينها|الفرق بين|كم سعر|كم سعرها|كم سعره|كم سعرهم|كم اسعار|اسعارهم|اسعارها|سعرهم|سعرها|سعره|بكم|كم صفحه|كم صفحة"
+    r"|كم عدد صفحات|عدد صفحات|صفحاتها|صفحاته|صفحاتهم|الاول منهم|الثاني منهم|الاولى منهم|الثانيه منهم|الاقصر فيهم|الاطول فيهم|الارخص فيهم"
+    r"|اقصر وحده|اطول وحده|ارخص وحده|اقصر واحد|اطول واحد|ارخص واحد)(?: |$)")
+_NEW_SEARCH47 = re.compile(r"(?:^| )(?:another|something else|anything else|other books|other novels|others|different|more books|new ones"
+                           r"|شي ثاني|شي غير|كتاب ثاني|كتب ثانيه|روايه ثانيه|رواية ثانية|غيرها|غيره|غيرهم|غيرهن|غير هذول|غير هذي|غير هذا|اخرى|اخري"
+                           r"|زياده|كمان واحد|عندكم ثاني|فيه ثاني)(?: |$)")
+
+
+def shown_followup47(message, mentioned, shown_ids, all_books):
+    """QADFIX47 (cases 1.2–1.3): the message asks about the books just shown — which one, the shorter / longer / cheaper of them,
+    their price or pages — or names only their titles; not a new search («شي ثاني»، "anything else")."""
+    if not shown_ids:
+        return False
+    m = " " + " ".join(normalize(re.sub(r"[؟?!.,،:;\"“”«»()]", " ", re.sub(r"[’'`]", "", message or ""))).lower().split()) + " "
+    if _NEW_SEARCH47.search(m):
+        return False
+    if _SHOWN_ASK47.search(m):
+        return True
+    mt = [t for t in (mentioned or []) if isinstance(t, str) and t.strip()]
+    if mt and all(any(b["book_id"] in set(shown_ids) for b in match_titles([t], all_books)) for t in mt):
+        return True
+    return False
+
+
+def carried_author47(user_messages, author_request, language="ar", all_books=None):
+    """QADFIX47 (cases 1.2–1.3): an author request that names nobody of this message — the people the visitor named in his own earlier
+    messages (latest first) as a new request, or None (nobody found, the request names them already, or a name is said now)."""
+    ar = dict(author_request or {})
+    mode = ar.get("mode")
+    if mode not in ("works", "both", "similar") or len(user_messages) < 2:
+        return None
+    # (a one-word name in more than two titles is a word, as in authors_named46: «بالعربي» is not «عميد الأدب العربي»)
+    _tc = (lambda w: _title_word_count_of(w, all_books)) if all_books else None
+    try:
+        if author_flow.persons_named46(user_messages[-1], authors, strict=True, title_count=_tc):
+            return None   # somebody is named now: the request of this message (authors_named46) stands
+    except Exception:  # noqa: BLE001
+        return None
+    for t in reversed(user_messages[:-1]):
+        try:
+            ps = author_flow.persons_named46(t, authors, strict=True, title_count=_tc)
+        except Exception:  # noqa: BLE001
+            ps = []
+        ps = [p for p in ps if p["kind"] == "by" or (mode in ("similar", "both") and p["kind"] == "like")]
+        if not ps:
+            continue
+        if len(ps) == 1 and ps[0].get("ambiguous"):
+            return None   # «برونتي» alone: the which-one question was the answer then; nothing to add now
+        names = []
+        for p in ps:
+            names += [n for n in author_flow.person_names46(p["ids"], authors, english=language == "en") if n not in names]
+        if not names:
+            return None
+        out = dict(ar, aliases=[], carried47=True)
+        if len(names) == 1:
+            out.update(name_as_written=names[0], full_name=names[0])
+        else:
+            out.update(name_as_written=(" or " if language == "en" else " أو ").join(names), full_name="")
+        return out
+    return None
+
+
+# INBOX1121 (library inbox 2026-11-20 22:00 test conversation, §3 «بطولة نسوية»; MGR replay 11-21): «ابي كتاب مؤثر مو طويل بطولة نسوية
+# وسعيد» → «اللي عندنا ببطولة نسوية أجواءها كلها حزينة» (not true: 4816 / 3244 / 2868 …), then «ابي رواية» → «ما لقيت عندنا رواية كذا» and
+# 896 «بطل النساء» (its title words matched «بطولة») and 1434 (a male lead). A female lead is a wish we can read from the summaries: the
+# books whose summary opens on a woman or a girl (a noun, «بطلتها»، or a verb in the feminine after her name). It is kept through the
+# follow-ups («ابي رواية»), never a subject searched in titles, and the reply never says «all we have is sad» from a few cards
+_FEMALE_WISH47 = re.compile(
+    r"(?:^| )(?:بطوله (?:نسويه|نسائيه|انثويه|لامراه|لبنت)|بطله (?:امراه|انثي|بنت|فتاه|نسائيه|قويه)|البطله (?:امراه|بنت|فتاه|قويه)"
+    r"|بطلتها|بطلاتها|بطلات|شخصيه نسائيه|امراه قويه|بنت قويه|فتاه قويه|(?:عن|حول|قصه|قصة|حكايه|سيره) (?:امراه|بنت|فتاه|شابه|سيده)"
+    r"|female (?:lead|protagonist|hero|heroine|main character|narrator)|heroine|heroines|woman (?:lead|protagonist)|strong (?:female|woman|women|girl)"
+    r"|(?:about|story of) (?:a )?(?:woman|girl|young woman))(?: |$)")
+_FEMALE_REFUSED47 = re.compile(r"(?:^| )(?:مو|مش|ما ابي|لا) (?:لازم )?(?:بطوله نسويه|بطله|بطلتها)|(?:not|no need for|doesn't need) (?:a )?(?:female|heroine)")
+_FEMALE_TOPIC47 = re.compile(r"(?:^| )(?:بطوله|بطله|بطلتها|بطلات|نسويه|نسائيه|انثويه|heroine|female lead|female protagonist)(?: |$)")
+_FEM_NOUNS47 = {normalize(w) for w in (
+    "امرأة فتاة شابة سيدة بنت طفلة أرملة زوجة أم ابنة أخت طالبة كاتبة طبيبة معلمة ممرضة صحفية محامية رسامة أميرة ملكة ساحرة راقصة "
+    "مغنية جدة فتيات نساء أختان شقيقتان بطلتها البطلة الراوية راوية بطلة مراهقة يتيمة خادمة جارية").split()}
+_FEM_VERBS47 = {normalize(w) for w in (
+    "فقدت عاشت قررت تزوجت هربت وجدت اكتشفت ورثت عادت انتقلت تركت خسرت التقت ولدت نشأت كبرت سافرت تعلمت حاولت أرادت بدأت ظنت "
+    "تعيش تروي تكبر تواجه تحاول تبحث تقرر تكتشف تعود تهرب تحلم تكافح تقاوم تعمل تجد تفقد تنتقل تسافر تحكي تستيقظ تصل تختار تقع تكتب").split()}
+
+
+def female_lead_wish47(user_messages):
+    """INBOX1121: the female-lead wish said in this message or an earlier one (latest first; refused later = gone) -> the words, or None."""
+    for t in reversed(user_messages or []):
+        n = " " + " ".join(normalize(re.sub(r"[؟?!.,،:;«»()\"]", " ", t or "")).lower().split()) + " "
+        if _FEMALE_REFUSED47.search(n):
+            return None
+        m = _FEMALE_WISH47.search(n)
+        if m:
+            return m.group(0).strip()
+    return None
+
+
+def female_lead47(book):
+    """INBOX1121: the book's summary opens on a woman or a girl (her noun, «بطلتها», or a feminine verb right after her name)."""
+    s = normalize(re.sub(r"[^\w\s]", " ", str(book.get("summary") or ""))).split()
+    if not s:
+        return False
+    head = [strip_al(w) for w in s[:3]]   # (her noun opens it: «بنت عطشة فتاة قوية»; not «حالم وحيد يلتقي فتاة»)
+    if any(w in _FEM_NOUNS47 or (w[:1] in "وب" and w[1:] in _FEM_NOUNS47) for w in head):
+        return True
+    if any(strip_al(w) in {"نساء", "فتيات", "اختان", "شقيقتان", "بنات"} for w in s[:5]):
+        return True   # «تتشابك حيوات ثلاث نساء»
+    if "بطلتها" in s[:40] or "بطلات" in s[:40]:
+        return True
+    return any(w in _FEM_VERBS47 for w in s[1:6])   # «رواية بول أوستر. آنا بلوم تكتب …»
+
+
+_FICTION47 = {"رواية", "قصص قصيرة", "يافعين", "قصص مصورة", "أطفال"}
+
+
+def series_hit42(book, word):
+    """The book's title or series name (a set's summary too) carries the series word."""
+    fields = [book.get("title"), book.get("series_name")] + ([book.get("summary")] if (book.get("set_kind") or book.get("volumes")) else [])
+    ws = {strip_al(w) for f in fields for w in normalize(re.sub(r"[^\w\s]", " ", str(f or ""))).lower().split()}
+    ws |= {w[1:] for w in ws if w.startswith("و") and len(w) > 3}
+    return word in ws
+
+
+# QADFIX43 (QAD 2026-11-18 case 5.1, grave; the 11-17 49.1 family): «عندكم أجزاء أغنية الجليد والنار لجورج مارتن كلها؟» → «ما أقدر أؤكد إن
+# كل الأجزاء متوفرة» and two parts, while all five (series_name «A Song of Ice and Fire») were candidates: «أجزاء / كل أجزاء / جميع أجزاء X»
+# beside an author asks for his series as «سلسلة X» does (series_word42 needed «سلسلة»); the series is the one of his books in stock
+# with two parts or more (its Arabic name need not match the series name recorded in English)
+_PARTS43 = re.compile(r"(?:^| )[وب]?(?:(?:كل|جميع) )?(?:ال)?(?:اجزاء|اجزائها|اجزاءها|اجزائه|اجزاءه)(?: |$)"
+                      r"|(?:^| )(?:all|every) (?:the |of the )?(?:parts|volumes|books in the series)(?: |$)"
+                      r"|(?:^| )(?:the )?(?:whole|entire|complete) series(?: |$)")
+
+
+def parts_asked43(message):
+    """«عندكم أجزاء أغنية الجليد والنار كلها؟»، «كل أجزائها»، "all the parts" -> True; «الجزء الثاني»، «كتاب من جزئين» -> False."""
+    t = " ".join(normalize(re.sub(r"[؟?!.،,«»()]", " ", message or "")).split()).lower()
+    return bool(_PARTS43.search(t))
+
+
+def series_named45(message, all_books):
+    """QADFIX45 (case 9.1): a recorded series of ours (two words or more) written in the message -> (series_name, {catalog authors of its
+    books in stock}), else None. «كل أجزاء مقبرة الكتب المنسية لزافون» -> («مقبرة الكتب المنسية», {«كارلوس زافون»})."""
+    _k = lambda s: " " + " ".join(normalize(re.sub(r"[؟?!.،,:«»()\-–—]", " ", s or "")).lower().split()) + " "
+    t = _k(message)
+    if len(t.split()) < 2:
+        return None
+    found = {}
+    for b in all_books.values() if isinstance(all_books, dict) else all_books:
+        sn = (b.get("series_name") or "").strip()
+        ks = _k(sn)
+        if not sn or len(ks.split()) < 2 or not is_available(b):
+            continue
+        if any(" " + p + ks.strip() + " " in t for p in ("", "و", "ل", "ب")) or (
+                ks.startswith(" سلسله ") and " " + " ".join(ks.split()[1:]) + " " in t):
+            found.setdefault(sn, set()).add((b.get("author") or "").strip())
+    if len(found) != 1:
+        return None
+    sn, auth = next(iter(found.items()))
+    return sn, {a for a in auth if a}
+
+
+def author_series43(books, word=None):
+    """The author's books in stock -> (series_name, its books in order) when exactly one recorded series of his has two parts or
+    more in stock (or exactly one of them carries the series word); else None."""
+    by = {}
+    for b in books:
+        sn = (b.get("series_name") or "").strip()
+        if sn and is_available(b):
+            by.setdefault(sn, []).append(b)
+    by = {k: v for k, v in by.items() if len(v) >= 2}
+    if word and len(by) > 1:
+        _hit = {k: v for k, v in by.items() if any(series_hit42(b, word) for b in v)}
+        if len(_hit) == 1:
+            by = _hit
+    if len(by) != 1:
+        return None
+    sn, bs = next(iter(by.items()))
+    return sn, sorted(bs, key=lambda b: (b.get("series_position") if isinstance(b.get("series_position"), (int, float)) else 99, b["book_id"]))
+
+
+# QADFIX43 (QAD 2026-11-18 case 4.2, grave; the 11-17 32.2 family): «طيب فيه شي عنه سعره ما يتعدى ٣٠؟» after «عندكم شي عن صلاح الدين
+# الأيوبي؟» → «صلاح الدين الأيوبي سعره ٥٤٫٠٣ … ما لقيت كتابًا آخر عنه» while 963 (24.03) is in stock: «عنه» made the turn a question about
+# the book shown (its title is the subject's own words), and the price guidance looked at the whole shop. «شي / كتاب / غيره … عنه / عنها»
+# asks for books ABOUT the subject of the message before: the same subject, the new wishes (the price) applied
+_SUBJ_PRON43 = re.compile(r"(?:^| )(?:شي|شيء|اشياء|كتاب|كتب|روايه|روايات|حاجه|غيره|غيرها|ثاني|ثانيه|زياده)(?: \S+){0,2} (?:عنه|عنها|عنهم|حوله|حولها)(?: |$)"
+                          r"|(?:^| )(?:anything|something|books?|more|another)(?: \S+){0,2} (?:about|on) (?:him|her|them)(?: |$)")
+
+
+def subject_pron_said43(message):
+    """«فيه شي عنه سعره ما يتعدى ٣٠؟»، «أبي كتاب ثاني عنها» -> True; «كم سعره؟»، «وش رأيك فيه؟»، «وش تعرف عنه؟» -> False."""
+    t = " ".join(normalize(re.sub(r"[؟?!.،,«»]", " ", message or "")).split()).lower()
+    return "«" not in (message or "") and bool(_SUBJ_PRON43.search(t))
+
+
+def subject_pronoun43(user_messages, mentioned):
+    """-> the title the interpreter took for «عنه» that is the subject the message before asked about («عن صلاح الدين الأيوبي»), else None."""
+    if len(user_messages) < 2 or not subject_pron_said43(user_messages[-1]):
+        return None
+    prev = " " + " ".join(normalize(re.sub(r"[؟?!.،,«»]", " ", " ".join(user_messages[:-1]))).split()).lower() + " "
+    for m in mentioned or []:
+        k = " ".join(normalize(re.sub(r"[؟?!.،,«»]", " ", m or "")).split()).lower()
+        if k and re.search(r" [وب]?(?:عن|حول|about|on) " + re.escape(k) + " ", prev):
+            return m
+    return None
+
+
+# QADFIX43 (QAD 2026-11-18 case 31.1, medium): «أيهم أبدأ فيه: الطنطورية ولا ثلاثية غرناطة؟» → the series-part guidance and one card: two
+# books in stock named with «أيهم / أيهما / which» are compared, whatever word of a series one of the titles carries
+_WHICH43 = re.compile(r"(?:^| )(?:ايهم|ايهما|ايها|اي واحد|اي وحده|اي واحده|مين فيهم|وش الافضل|ايش الافضل|which(?: one)?)(?: |$)")
+
+
+def which_of_titles43(message, mentioned, all_books):
+    """-> True when the message asks which of two or more titles named, each a different book in stock."""
+    if len(mentioned or []) < 2 or not _WHICH43.search(" ".join(normalize(re.sub(r"[؟?!.،,:«»]", " ", message or "")).split()).lower()):
+        return False
+    ids = []
+    for m in mentioned:
+        hit = [b for b in match_titles([m], all_books, max_rank=1) if is_available(b)]
+        if not hit:
+            return False
+        ids.append(hit[0]["book_id"])
+    return len(set(ids)) >= 2
+
+
+# QADFIX43 (QAD 2026-11-18 case 2.2, medium; the 11-17 12.1 family): «اذكري الباقي لو سمحتي» after the IPAF 2023 novels that did not win
+# added the winner: the prize result said before (the lists only) holds for «the rest / more / others» of the same list
+_MORE43 = re.compile(r"(?:^| )(?:ال)?(?:باقي|الباقي|باقيها|باقيهم|البقيه|بقيتها|بقيتهم|المزيد|مزيد|زياده|غيرها|غيرهم|كمان|اكثر|الثانيه|الثانيين"
+                     r"|the rest|rest|more|others|other ones)(?: |$)")
+
+
+def character_wish41(phrase):
+    """«الشخصيات»، «دراما وشخصيات»، «شخصيات عميقة» -> True (no subject); «الشخصيات التاريخية»، «الشخصيات البارزة» -> False."""
+    ws = [w[1:] if w.startswith("و") and w[1:] in _CHAR41 else w for w in normalize(phrase or "").split() if w]
+    return bool(ws) and any(w in _CHAR41 for w in ws) and all(w in _CHAR41 or w in _CHAR_ADJ41 for w in ws)
+
+
 def style_wish38(phrase):
     """«لغة فصيحة متينة»، «لغتها جميلة»، «أسلوب سلس»، «بالفصحى»، «فصيحة» -> True (a wish on the writing, no subject);
     «أسلوب الكتابة»، «تعلم الفصحى»، «اللغة العربية»، «الحب» -> False (QADFIX38 #1)."""
     ws = [w for w in normalize(phrase or "").split() if w]
     if not ws:
         return False
+    if character_wish41(phrase):
+        return True   # QADFIX41 (case 34.2)
     # «وأسلوب بليغ»، «ولغتها»: the joined «و» is a link
     ws = [w[1:] if w.startswith("و") and len(w) > 3 and (w[1:] in _STYLE_NOUN38 or w[1:] in _STYLE_ADJ38) else w for w in ws]
     core = [w for w in ws if w not in _STYLE_LINK38]
@@ -1373,17 +2429,24 @@ def ya_shelf36(book, card):
 # kind is read in the young book's own record: its subgenres / card themes, the words of these families (the young readers' shelf
 # records keywords in English: "Mystery", "Thriller", "Romance"), or the wish's own words in its title / keywords / subjects
 _KIND_FAMILIES37 = {
-    "thriller": (re.compile(r"تشويق|اثاره|مثير|thriller|suspense"),
-                 re.compile(_YOUNG_PRE33 + r"(?:تشويق\S*|اثاره|مثيره)(?= |$)|\b(?:thrillers?|suspense\w*)\b")),
+    # (QADFIX48, case 43.2: «ثريلر» as the visitors write it)
+    "thriller": (re.compile(r"تشويق|اثاره|مثير|ثريلر|thriller|suspense"),
+                 re.compile(_YOUNG_PRE33 + r"(?:تشويق\S*|اثاره|مثيره|ثريلر)(?= |$)|\b(?:thrillers?|suspense\w*)\b")),
     "romance": (re.compile(r"رومانس|رومنس|عاطفي|romance|romantic|love stor"),
                 re.compile(_YOUNG_PRE33 + r"(?:رومانس\S*|رومنس\S*|عاطفيه)(?= |$)|\b(?:romance|romantic|love story)\b")),
     "scifi": (re.compile(r"خيال علمي|science fiction|sci ?fi|scifi"),
               re.compile(r"(?:^| )(?:ال)?خيال (?:ال)?علمي(?= |$)|\b(?:sci ?fi|science fiction)\b")),
     "dystopia": (re.compile(r"ديستوب|ديستوپ|بائس|dystop"), re.compile(_YOUNG_PRE33 + r"(?:ديستوب\S*|بائس\S*)(?= |$)|\bdystop\w*")),
-    "horror": (re.compile(r"رعب|horror"), re.compile(_YOUNG_PRE33 + r"(?:رعب)(?= |$)|\bhorror\b")),
+    # QADFIX48 (case 48.2): a young readers' horror is recorded as ghosts, a haunted or cursed place, or dark fantasy (Zafón's «ثلاثية
+    # الضباب»: «فانتازيا مظلمة»، «أرواح»، «اللعنة»), seldom as «رعب»
+    "horror": (re.compile(r"رعب|مرعب|horror|اشباح|شبح|ghost"),
+               re.compile(_YOUNG_PRE33 + r"(?:رعب|مرعب\S*|اشباح|شبح|ارواح|مسكون\S*|ملعون\S*|لعنه)(?= |$)|فانتازيا مظلمه"
+                          r"|\b(?:horror|ghosts?|haunted|dark fantasy)\b")),
     "historical": (re.compile(r"تاريخي|historical"), re.compile(_YOUNG_PRE33 + r"(?:تاريخي|تاريخيه)(?= |$)|\bhistorical\b")),
     "adventure": (re.compile(r"مغامر|adventure"), re.compile(_YOUNG_PRE33 + r"(?:مغامر\S*)(?= |$)|\badventures?\b")),
 }
+# QADFIX49 (case 6.1): the kinds of story that are a kind of fiction whatever the subject (not «تاريخي»: a history book is no novel)
+_STORY_KINDS49 = {"thriller", "romance", "scifi", "dystopia", "horror", "mystery", "fantasy"}
 # a grown-up who says he wants adult books, or refuses the young readers' shelf, never gets them
 _ADULT_ONLY37 = re.compile(r"(?<!young) (?:للكبار|كبار|adults?|grown ups?|grownups?) |(?:مو|مش|لا|غير|بدون|بلا) (?:من )?(?:رف )?(?:ال)?(?:يافعين|مراهقين)"
                            r"|(?:not|no|non|without) (?:a )?(?:ya|young adult|teen\w*)\b")
@@ -1519,12 +2582,63 @@ _HEADS30 = {normalize(w) for w in ("بناء تكوين تطوير تحسين ت
                                    "تأسيس تاسيس انشاء إنشاء بدء اطلاق إطلاق خطوات مراحل اساسيات أساسيات").split()}
 
 
+# QADFIX40 (QAD 2026-11-15 case 6.1, medium; QADFIX39 46.2 in another form): «أبغى كتاب يشرح مراحل كتابة خطة عمل لمشروعي» → the subject
+# «خطة العمل» (no book has both words) was cut to «خطه» alone → «ما لقينا… عن «خطه»… ولا تعرض أي كتاب», no card, while The Lean Startup,
+# Zero to One, «سن الرشد» (ريادة الأعمال) and «قوة الحمقى» (روّاد الأعمال) are in stock. A business plan is written for a new business:
+# the books on starting one are searched beside it (the phrase itself stays a wish, said unanswered when no book is a plan guide)
+_PLAN40 = re.compile(r"(?:^| )(?:ل|ب|و)?(?:ال)?(?:خطه|خطط) (?:ل|ال|لل)?(?:عمل|اعمال|مشروع|مشاريع|مشروعي|مشروعك|تجاريه|تجاري|شركه|شركتي)(?: |$)"
+                     r"|business ?plans?|(?:^| )(?:ال)?دراسه (?:ال)?جدوي(?: |$)|feasibility study|startup plan")
+_PLAN_SUBJECTS40 = ["ريادة الأعمال", "الشركات الناشئة"]   # (not «رواد الأعمال»: «الأعمال الكاملة… من رواد الهايكو» has both words)
+
+
+def plan_subjects40(phrase):
+    """«خطة العمل»، «كتابة خطة عمل لمشروعي»، "business plan" -> the subjects of starting a business (QADFIX40); else []."""
+    t = " ".join(normalize(phrase or "").split())
+    return list(_PLAN_SUBJECTS40) if (len(t.split()) <= 7 and _PLAN40.search(t)) else []
+
+
 def head_object30(phrase):
     """«بناء العادات» -> «العادات»; «تطوير الذات» -> «الذات»; «الحرب الباردة» -> None (QADFIX30 #4)."""
     ws = " ".join(normalize(phrase or "").split()).split()
     if len(ws) >= 2 and (ws[0] in _HEADS30 or strip_al(ws[0]) in _HEADS30) and len(ws[1]) >= 3:
-        return " ".join(ws[1:])
+        _obj = " ".join(ws[1:])
+        if strip_al(ws[1]) in _STATE41 or _obj in _PLACE_NOUNS or strip_al(_obj) in {strip_al(p) for p in _PLACE_NOUNS}:
+            # QADFIX41 (QAD 2026-11-16 case 41.1, grave): «تأسيس المملكة» → «المملكه» searched beside it brought every book on Saudi
+            # Arabia before the founding and King Abdulaziz: the founding of a state is not the state itself
+            return None
+        return _obj
     return None
+
+
+_STATE41 = {normalize(w) for w in "مملكه دوله بلاد وطن امه دولة مملكة".split()}
+
+
+def _flat41(text):
+    return [strip_al(w) for w in normalize(re.sub(r"[^\w\s]", " ", str(text or ""))).split()]
+
+
+def literal_title_runs41(message, topic_phrases):
+    """QADFIX41 (case 43.1): the runs of two or three words of the visitor's message that carry a word of a subject asked
+    («قصص الأنبياء لطفل عمره ٦» with the subject «الأنبياء» -> («قصص», «انبياء»)), «ال» taken off each word."""
+    ws = _flat41(message)
+    subj = {strip_al(w) for p in topic_phrases for w in normalize(p).split() if len(w) >= 3}
+    out = []
+    for n in (3, 2):
+        for i in range(len(ws) - n + 1):
+            run = tuple(ws[i:i + n])
+            if (any(w in subj for w in run) and all(len(w) >= 2 for w in run) and sum(len(w) >= 3 for w in run) >= 2
+                    and not any(w in _RUN_STOP41 for w in (run[0], run[-1]))):
+                out.append(run)
+    return out
+
+
+_RUN_STOP41 = {strip_al(normalize(w)) for w in "عن في من الى على مع او و ل لل ب اللي الذي التي ابي ابغى ابغي ودي عندكم فيه شي كتاب كتب لطفل "
+                                                  "لطفله لولد لبنت عمره عمرها سنين سنوات".split()}
+
+
+def title_has_run41(title, runs):
+    t = " " + " ".join(_flat41(title)) + " "
+    return any(" " + " ".join(r) + " " in t for r in runs)
 
 
 def _routine_topics(unsupported):
@@ -1552,6 +2666,57 @@ def _narrow_followup(text):
 
 # QADFIX7 #5 (QAD 2026-10-19, case 8): «سلسلة روايات أجزاء كثيرة أتابعها» — a wish for a series, searched in series_name
 _SERIES_WISH = re.compile(r"(?:^| )(?:سلسله|سلاسل|السلسله|السلاسل|اجزاء|الاجزاء|ثلاثيه|رباعيه|خماسيه|series|trilogy)(?: |$)")
+# QADFIX49 (case 29.1): a series on the screen — "TV series", "adapted into a series", "a Netflix series", «سلسلة تلفزيونية»
+_SCREEN_SERIES49 = re.compile(
+    r"(?:^| )(?:(?:tv|television|telly|netflix|hbo|bbc|itv|amazon|prime|hulu|apple tv|disney|streaming|mini|web|drama|period drama|tv drama"
+    r"|costume drama|limited|anime|cartoon|animated)\s+(?:\S+\s+)?(?:series|serieses|show)"
+    r"|(?:adapted|adapt|made|turned|become|became|becomes|adaptations?|converted|filmed|developed)\s+(?:\S+\s+){0,3}?(?:into|as|to|in)\s+"
+    r"(?:a |an |the )?(?:\S+\s+)?series"
+    r"|series\s+(?:adaptations?|versions?|based on|of it|on (?:tv|netflix|hbo|television|bbc|amazon)|episodes?|seasons?)"
+    r"|(?:سلسله|سلاسل|مسلسل|مسلسلات) (?:تلفزيونيه|تليفزيونيه|تلفزيونيا|نتفلكس|نتفليكس|درامي\S*|كرتون))(?= |$)")
+
+
+def screen_series_only49(text):
+    """Every «series» / «سلسلة» said in the message is one on the screen (QADFIX49): no wish for a series of books."""
+    t = " " + " ".join(normalize(text or "").lower().split()) + " "
+    if not _SCREEN_SERIES49.search(t):
+        return False
+    for _ in range(3):
+        t = " " + " ".join(_SCREEN_SERIES49.sub("  ", t).split()) + " "
+    return not _SERIES_WISH.search(t)
+
+
+def adaptation_ok(book, prefs):
+    """QADFIX51: the book carries the adaptation wished (kind, years, origin)."""
+    return bool(prefs.get("adaptation")) and bool(honors.matches_adaptation(
+        book["book_id"], prefs["adaptation"], prefs.get("adaptation_max_year"), prefs.get("adaptation_origin"), prefs.get("adaptation_min_year")))
+
+
+# QADFIX51 (case 26.1): the words that describe a screen work (when it was shown, where it was made, on what) — never a book's subject
+_SCREEN_DESC51 = {normalize(w) for w in (
+    "رمضان برمضان لرمضان رمضاني رمضانيه رمضانيات الرمضاني الرمضانيه الرمضانيات خليجي خليجيه الخليجي الخليجيه مصري مصريه المصري "
+    "المصريه سوري سوريه السوري السوريه تركي تركيه التركي التركيه كوري كوريه الكوري الكوريه هندي هنديه الهندي الهنديه لبناني لبنانيه "
+    "كويتي كويتيه سعودي سعوديه عربي عربيه العربي العربيه نتفلكس نتفليكس شاهد تلفزيوني تلفزيونيه التلفزيوني التلفزيونيه تلفزيون "
+    "التلفزيون التلفاز تلفاز شهير شهيره الشهير الشهيره مشهور مشهوره المشهور المشهوره مشهورين ناجح ناجحه قديم قديمه جديد جديده "
+    "انعرض انعرضت عرض عرضت تنعرض تعرض يعرض نزل نزلت في موسم مواسم "
+    "ramadan gulf egyptian syrian turkish korean indian netflix tv television famous popular hit old new aired shown").split()}
+_SCREEN_W51 = {normalize(w) for w in "فيلم فلم افلام أفلام فلام مسلسل مسلسلات سينما السينما الافلام المسلسلات دراما الدراما درامي دراميه "
+               "film films movie movies series show shows drama".split()}
+
+
+def screen_desc51(phrase, text=""):
+    """QADFIX51 (case 26.1): with a film / series wish, a wish made only of the screen work's words («مسلسلات رمضانية»، «رمضانية»، «مسلسل
+    خليجي»، «انعرضت في رمضان») describes the adaptation, not the book — unless the visitor says the book is about it («عن رمضان»)."""
+    ws = normalize(re.sub(r"[؟?!.،,«»()]", " ", str(phrase or ""))).lower().split()
+    if not ws or not set(ws) <= (_SCREEN_DESC51 | _SCREEN_W51):
+        return False
+    if not set(ws) & (_SCREEN_DESC51 - {normalize("في")}):
+        return False   # (screen words alone are handled by the adaptation wish itself)
+    t = " " + " ".join(normalize(re.sub(r"[؟?!.،,«»()]", " ", str(text or ""))).lower().split()) + " "
+    core = [w for w in ws if w not in _SCREEN_W51 and w != normalize("في")]
+    return not any(re.search(r" (?:عن|حول|about|on) (?:ال)?" + re.escape(strip_al(w)) + " ", t) for w in core)
+
+
 _SERIES_REFUSED = re.compile(r"(?:^| )(?:(?:not|no|without|non|مو|مب|مش|بدون|بلا|غير|ليس|ليست|ما ابي|ماابي|ما تكون|مو تكون)\s+(?:\S+\s+){0,3}?"
                              r"(?:سلسله|سلاسل|السلسله|السلاسل|اجزاء|ثلاثيه|series|trilogy)|standalone|stand-alone|stand alone|مستقله|منفرده|منفصله)(?: |$)")
 # QADFIX7 #12 (QAD 2026-10-19, case 49): «شعر لشاعرات خليجيات» is not an author named «مجموعة شاعرات»
@@ -1585,6 +2750,9 @@ def women_wish(text, titles=()):
         k = " ".join(normalize(str(x or "")).split())
         if len(k) >= 4:
             t = t.replace(" " + k + " ", "  ")
+    # INBOX1121 (QADFIX47): «بطلتها امرأة قوية»، "a strong female lead", «رواية عن بنت» ask for a woman in the story, not by its author
+    for _ in range(3):   # (one match takes the spaces around it: the next phrase is matched on the next pass)
+        t = " " + " ".join(_FEMALE_WISH47.sub("  ", t.lower()).split()) + " "
     return bool(_PEOPLE_WOMEN.search(" ".join(_WOMEN_REF.sub(" ", t).split())))
 
 
@@ -1641,6 +2809,24 @@ def drop_unknown_adult30b(scored, on_shelf, content_known, young_book):
     return [x for x in scored if x[2]["book_id"] not in out], out
 
 
+def subject_pred57(phrases, all_books):
+    """QADFIX57 (QAD 2026-12-02 case 36.2): the interpreter's subjects as a test on a book -> callable(book) or None. Each subject is
+    tried whole, and when no book has it whole, by its rarest word (as the subject search does later: «لاعبو كرة القدم» → «كره القدم»)."""
+    ti = topics.index(all_books)
+    qs = []
+    for p in topics.searchable([str(u) for u in (phrases or ()) if str(u or "").strip()], ti):
+        if any(topics.match([p], i, ti)[0] for i in all_books):
+            qs.append(p)
+        else:
+            fb = topics.football54(p) or (("كرة القدم") if re.search(r"(?:^| )(?:ال)?(?:كره|كوره) (?:ال)?قدم(?: |$)", " ".join(normalize(p).split())) else None)
+            c = fb or topics.core_word(p, ti)
+            if c:
+                qs.append(c)
+    if not qs:
+        return None
+    return lambda b: any(topics.match([q], b["book_id"], ti)[0] for q in qs)
+
+
 def longlist_only30(user_messages):
     """QADFIX30 m6 (QAD 2026-11-07 cases 5.2–5.3): «سمّ لي اللي وصلت الطويلة بس وما دخلت القصيرة»، «كم وحدة بالضبط وصلت الطويلة بس؟»
     -> True: the books that reached the longlist only (said in the last two messages)."""
@@ -1684,6 +2870,8 @@ def omnibus_for(mentioned, message, part_wanted, all_books):
             mw = _words27(m).split()
             if not mw or len("".join(mw)) < 4:
                 continue
+            if chat_rules.title_key(m) == chat_rules.title_key(b.get("title") or ""):
+                continue   # QADFIX43 (case 31.1): the volume named by its own title is no part of it (a part asked: below)
             if re.search(r" [وبلف]?" + " ".join(re.escape(w) for w in mw) + " ", text):
                 held.append(m)
                 if not (own.get(chat_rules.title_key(m), set()) - {b["book_id"]}):
@@ -1740,6 +2928,19 @@ def no_cut(phrase):
     return len(w) == 2 and w[0].startswith("ال") and not w[1].startswith("ال") and w[1] not in _NO_CUT_SMALL
 
 
+# QADFIX45 (QAD 2026-11-20 case 14.1, medium): «معركة ستالينغراد» (no book names Stalingrad) was cut to «معركه» — every battle in stock
+# («دور الصدفة والغباء…»، «يوم ميسلون»، then «أزينكور» under «عنها»). An event noun in front of a name is never the subject left alone
+_EVENT_HEADS45 = {normalize(w) for w in "معركه معركة معارك موقعه موقعة غزوه غزوة حرب حروب حصار ثوره ثورة مجزره مجزرة انتفاضه انتفاضة "
+                                        "battle siege war".split()}
+
+
+def event_cut45(core, phrase):
+    """QADFIX45: the cut word is the event noun at the head of the phrase («معركه» of «معركة ستالينغراد») -> True."""
+    ws = normalize(phrase or "").lower().split()
+    c = strip_al(normalize(core or "").lower())
+    return len(ws) >= 2 and c in {strip_al(ws[0])} and strip_al(ws[0]) in {strip_al(x) for x in _EVENT_HEADS45}
+
+
 def core_hits_ok(core, books, topic_index):
     """QADFIX11 (case 32.1): a subject word found only as the author's own name («بلوك» in «قانون مورفي» by آرثر بلوك) is no subject."""
     cn = strip_al(normalize(core))
@@ -1771,6 +2972,12 @@ _Q7_FICTION = {"رواية", "قصص قصيرة", "قصص مصورة", "مسرح
 
 
 _ADAPT_AFTER = re.compile(r"(?:بعد|من بعد|after|since) (?:سنه |عام |the )?((?:19|20)\d\d|الالفين|الفين|الالفينات|2000s)")
+
+
+_WESTERN41 = re.compile(r"^ (?:(?:ال)?رعاه(?: (?:ال)?بقر)?|(?:ال)?كاوبوي|(?:ال)?كاوبويز|(?:ال)?غرب (?:ال)?امريكي|(?:ال)?غرب (?:ال)?الامريكي"
+                        r"|(?:ال)?ويسترن|cowboys?|wild west|(?:the )?american west|westerns?) $")
+_INTO_EN41 = re.compile(r" (?:translated|translation|translations) (?:in|into|to) english | english (?:translation|translations|translated) "
+                        r"| (?:مترجم|مترجمه|مترجمة|ترجمه|ترجمة) (?:لل|الى ال|إلى ال|لل|بال)?(?:انجليزي|انجليزيه|انقليزي|انقليزيه|انجليزية) ")
 
 
 def prefs_from_ai(ai, normalized):
@@ -1819,6 +3026,14 @@ def prefs_from_ai(ai, normalized):
             prefs["adaptation_min_year"] = 2000 if not _y.isdigit() else int(_y)
         _screen_w = {normalize(w) for w in "فيلم فلم افلام أفلام فلام مسلسل مسلسلات سينما السينما الافلام المسلسلات film films movie movies series".split()}
         unsupported = [u for u in unsupported if not (set(normalize(u).split()) <= _screen_w | {normalize("بعد"), normalize("الالفين")})]
+        # QADFIX51 (QAD 2026-11-26 case 26.1, grave; the QADFIX25 49.1 family): «روايات عربية تحولت مسلسلات رمضانية» → «ولا كتابًا متوفرًا تحوّل
+        # إلى مسلسل» while 18 Arabic novels with series rows are in stock: «رمضانية» stayed a subject («رمضانيه») and emptied the books. A
+        # word describing the screen work itself («رمضاني / خليجي / مصري / تركي / نتفلكس / تلفزيوني»، «انعرض في رمضان») is the series', not
+        # the book's subject
+        _sd51 = [u for u in unsupported if screen_desc51(u, normalized)]
+        if _sd51:
+            unsupported = [u for u in unsupported if u not in _sd51]
+            prefs["screen_desc51"] = _sd51
     # QADFIX22 (QAD 2026-10-27, case 19.1): «بنتي ١١ سنة تحب المانجا» — «مانجا» is the comics shelf (Japanese comics first by
     # their facts), not a kind no card carries: kept as a subgenre it was relaxed into a subject searched in the summaries,
     # found nowhere, and the child was told «ما عندنا»
@@ -1840,6 +3055,11 @@ def prefs_from_ai(ai, normalized):
               "audience": ai.get("audience") or detect_audience(normalized),
               "avoid": set(ai.get("avoid_content") or [])}
     exclusions = {"moods": set(ai["moods_exclude"]), "weight": set(ai["weight_exclude"])}
+    if prefs.get("translated") == "yes" and _INTO_EN41.search(" " + (normalized or "") + " "):
+        # QADFIX41 (replay of QAD 2026-11-16 case 30.1): "Do you carry any Mahfouz novel translated into English?" → «none in English»
+        # while «The Thief and the Dogs» is in stock: «translated» was read as «translated into Arabic» (an Arabic copy); a translation
+        # into English is the English copy asked (the copy language wish), not an Arabic translation
+        prefs["translated"] = None
     if (not prefs["original_languages"] and not prefs.get("translated")
             and re.search(r"\barabic (?:novel|novels|story|stories|literature|poetry|fiction|novella)\b", normalized or "")
             and not re.search(r"in arabic|arabic (?:translation|copy|copies|edition|version)|translated|translation", normalized or "")):
@@ -1854,7 +3074,21 @@ def prefs_from_ai(ai, normalized):
     if era_said(normalized):
         # QADFIX25 (case 49.1, grave): «الأدب الإنجليزي الفيكتوري» — the era is a range of first-publication years (years_said),
         # not a subject searched in the summaries (it found nothing and ~40 Victorian books in stock were never offered)
-        unsupported = [u for u in unsupported if not era_said(u) and not _ERA_WORD.search(" " + " ".join(normalize(u).split()) + " ")]
+        unsupported = [u for u in unsupported if not era_said(u) and not _ERA_WORD.search(" " + " ".join(normalize(u).split()) + " ")
+                       # QADFIX44 (case 43.1): «عصر النهضة» said as the time of writing of Arabic books is those years, not a subject
+                       and not (nahda_said44(normalized) and _NAHDA44.search(" " + " ".join(normalize(u).split()) + " ")
+                                and not _NAHDA_NOT44.search(" " + " ".join(normalize(u).split()) + " "))
+                       # QADFIX46 (QAD 2026-11-21 case 2.1): the interpreter gave the bare «النهضة» («قادة الفكر» alone, by its
+                       # summary's word) — with the Nahda said as the time of writing it is those years too
+                       and not (nahda_said44(normalized) and re.fullmatch(r"(?:ال)?نهضه(?: (?:ال)?عربيه)?", " ".join(normalize(u).split())))]
+        if nahda_said44(normalized) and not prefs["original_languages"] and prefs.get("translated") != "yes":
+            prefs["original_languages"] = {"ar"}   # QADFIX44: the Arabic Nahda is books written in Arabic
+        if nahda_said44(normalized):
+            # QADFIX45 (QAD 2026-11-20 case 5.1, grave): the interpreter also gave «أدب النهضة» as a kind; no card carries it, so it was
+            # relaxed into a subject searched in the summaries («قادة الفكر» alone, by a passing «نهضة»): the Nahda is the years of writing
+            _nk45 = lambda s: bool(re.search(r"(?:^| )(?:ال)?نهضه(?: |$)|nahda|renaissance", " ".join(normalize(s).split()).lower()))
+            prefs["subgenres"] = [s for s in prefs["subgenres"] if not _nk45(s)]
+            prefs["soft_subgenres"] = [s for s in prefs.get("soft_subgenres") or [] if not _nk45(s)]
     if pprefs.get("audience") in ("children", "young_adult") and "سيرة نبوية" in prefs["genres"]:
         # QADFIX25 (case 43.1, grave): the Prophet's life for a child is on the children's religious shelf («سلسلة قصص نبي الرحمة»،
         # «قصص الأنبياء»), not the academic studies catalogued «سيرة نبوية» / «تاريخ»
@@ -2027,6 +3261,7 @@ def localize_reason(reason):
 # ---------------------------------------------------------------------------
 
 GENRE_WITH_AUDIENCE = {"children": "أطفال", "young_adult": "يافعين"}
+_NOT_ON_YA40 = {"شعر"}   # QADFIX40 (case 19.2): forms the young readers' shelf does not hold
 
 
 def is_long(book, card):
@@ -2078,9 +3313,19 @@ def origin_labels(prefs):
 
 def wanted_genres(prefs, pprefs):
     genres = set(prefs.get("genres") or ())
+    if genres and pprefs.get("audience") == "young_adult" and genres <= _NOT_ON_YA40:
+        # QADFIX40 (QAD 2026-11-15 case 19.2, medium): «وأخته ١٧ تحب الشعر» → «التنين الأبيض» (stories) and «يد ملأى بالنجوم» (a diary
+        # novel) from the young readers' shelf, no diwan among the candidates while the poetry shelf holds 107: the young readers'
+        # shelf holds no poetry book, so poetry asked for a teenager is the poetry shelf (the reply warns about adult content as before)
+        return genres
     if genres and pprefs.get("audience") in GENRE_WITH_AUDIENCE:
         # "قصة لبنتي" = a children's story; "رواية لولدي المراهق" = a young-adult novel
         genres.add(GENRE_WITH_AUDIENCE[pprefs["audience"]])
+        if (pprefs.get("audience") == "children" and (pprefs.get("reader_age") or 0) >= 9
+                and genres & {"رواية", "قصص قصيرة", "قصص مصورة"}):
+            # QADFIX44 (case 18.3): «قصة غموض وتحقيق» for a girl of 11 — the young readers' shelf («الفارس الحالم 2 - لغز الرجل الحديدي»,
+            # 9–12) is hers too; its books still pass the age check (a recorded range that covers her age)
+            genres.add("يافعين")
     return genres
 
 
@@ -2120,14 +3365,39 @@ def refusals_ok(b, card, prefs, exclusions):
     a title, the nearest prize books of a country), so no exception brings back a refused kind (AUDFIX, Codex audit 2026-10-25)."""
     if (exclusions["moods"] or exclusions["weight"]) and excluded_by_card(card, exclusions):
         return False
-    if prefs.get("subgenres_exclude") and matching_subgenres(b, prefs, key="subgenres_exclude", card=card):
+    if refused_kind50(b, prefs, card):
         return False   # QADFIX19 (case 38): «بدون سحر» — not «نصب الدير التذكاري» (magical realism)
     return True
 
 
+def refused_kind50(b, prefs, card):
+    """The book is of a kind the visitor refused (subgenres_exclude). QADFIX50 (QAD 2026-11-25 case 32.2): «اقصد روايات خيال علمي، مو
+    روايات حب» removed «Klara and the Sun» (keywords Sci-Fi … Love): a book of the kind wished now is not taken out by a refused kind that
+    only one of its keywords carries (its own subgenres do not)."""
+    if not prefs.get("subgenres_exclude"):
+        return False
+    _x = matching_subgenres(b, prefs, key="subgenres_exclude", card=card)
+    if not _x:
+        return False
+    if not prefs.get("subgenres") or not matching_subgenres(b, prefs, card=card):
+        return True
+    try:
+        own = {normalize(str(s)) for s in json.loads(b.get("subgenres") or "[]")}
+    except (TypeError, ValueError):
+        own = set()
+    return any(normalize(str(x)) in own for x in _x)
+
+
 # QADFIX26 (QAD 2026-11-03 case 33): a wish for non-fiction («كفاية خيال»، «مو روايات أصلًا»، «كتاب واقعي»، «من الواقع»)
-_NONFIC26 = re.compile(r" (?:كفايه|كفايا|مليت من|زهقت من|طفشت من|تعبت من|شبعت من) (?:ال)?(?:خيال|روايات|قصص)(?! علمي)(?: |$)"
-                       r"| (?:مو|مب|مش|ما ابي|ما ابغي|ما ابغى|بدون) (?:ال)?(?:روايات|روايه)(?: اصلا)?(?: |$)"
+# QADFIX48 (QAD 2026-11-23 case 13.1, minor): «مليت من الروايات الثقيلة، ابغى شي خفيف يضحكني» → two non-fiction books: tired of HEAVY novels
+# (a novel with a qualifier after it: «الثقيلة»، «اللي…»، «حزينة») is no wish for non-fiction
+_NONFIC26 = re.compile(r" (?:كفايه|كفايا|مليت من|زهقت من|طفشت من|تعبت من|شبعت من) (?:ال)?(?:خيال|روايات|قصص)(?! علمي)"
+                       r"(?! ال\S{3,}| (?:ثقيله|حزينه|طويله|كئيبه|معقده|صعبه|سوداويه|دمويه|مرعبه|رومانسيه|بوليسيه|تاريخيه|كلاسيكيه"
+                       r"|مترجمه|عربيه|ثقيل|حزين|طويل|كئيب|معقد|صعب|اللي|الي|التي|الذي)(?: |$))(?: |$)"
+                       r"| (?:مو|مب|مش|ما ابي|ما ابغي|ما ابغى|بدون) (?:ال)?(?:روايات|روايه)"
+                       # QADFIX44 (QAD 2026-11-19 case 2.1, grave): «بدون الرواية الفايزة» is one novel left out, not novels refused
+                       r"(?! (?:ال)?(?:فائزه|فايزه|فائز|فايز|فائزين|فايزين|فائزات|فايزات|اللي|الي|التي|الذي|نفسها|هذي|هذه|ذي|المترشحه|المرشحه)(?: |$))"
+                       r"(?: اصلا)?(?: |$)"
                        r"| (?:كتاب|كتب|شي) (?:من )?(?:ال)?(?:واقع|واقعي|واقعيه)(?: |$)| (?:غير روائي|غير روائيه|non ?-?fiction|nonfiction) ")
 
 
@@ -2136,6 +3406,20 @@ _NONFIC26 = re.compile(r" (?:كفايه|كفايا|مليت من|زهقت من|�
 # asked for is of that field, whatever its shelf
 _GENRE_TITLE26 = {"علم اجتماع": re.compile(r"(?:^| )[لبو]?(?:ال)?علم (?:ال)?اجتماع(?: |$)|sociolog"),
                   "علم نفس": re.compile(r"(?:^| )[لبو]?(?:ال)?علم (?:ال)?نفس(?: |$)|psycholog")}
+
+
+_KIND_AFTER50 = re.compile(r" (?:مو|مب|مش|ما ابي|ما ابغي|ما ابغى|بدون) (?:ال)?(?:روايات|روايه) (?:ال)?(?:حب|غرام|غراميه|رومانسي|رومانسيه|رومنسيه"
+                           r"|عاطفيه|عاطفي|رعب|بوليسيه|بوليسي|تاريخيه|تاريخي|خيال|خياليه|فانتازيا|اجتماعيه|حزينه|ثقيله|طويله|مترجمه|عربيه|سياسيه"
+                           r"|نفسيه|جريمه|جرايم|كلاسيكيه|قصيره|مراهقين|يافعين|اطفال|واقعيه|ساخره|كوميديا|حروب|حرب|عشق)(?: |$)")
+_NOVEL_WISH50 = re.compile(r"(?:^| )(?:اقصد|قصدي|ابي|ابغي|ابغى|ابغا|ودي|عطني|يعني)? ?(?:ال)?(?:روايات|روايه|novels?) (?:ال)?(?:خيال علمي|رعب|بوليسيه|تاريخيه"
+                           r"|فانتازيا|غموض|مغامرات|اجتماعيه|واقعيه|كلاسيكيه|ساخره|نفسيه|تشويق|اثاره|خياليه|science fiction|sci fi|horror|fantasy)(?: |$)")
+
+
+def novels_kind_refused50(text):
+    """QADFIX50 (QAD 2026-11-25 case 32.2): «اقصد روايات خيال علمي، مو روايات حب» refuses one kind of novel, never novels — not the
+    non-fiction wish of «مو روايات أصلًا»."""
+    t = " " + " ".join(normalize(re.sub(r"[؟?!.،,«»()]", " ", text or "")).split()) + " "
+    return bool(_KIND_AFTER50.search(t) or _NOVEL_WISH50.search(t))
 
 
 def _genre_in_title(b, genres):
@@ -3151,6 +4435,13 @@ def origin_label(book, language="ar"):
     """Original / translated / other-language label, without guessing unknown origins."""
     edition = (book.get("language") or "ar").strip() or "ar"
     orig = (book.get("original_language") or "").strip()
+    # QADFIX41 (QAD 2026-11-16 case 30.1, minor): "an English translation of a Mahfouz novel?" → «The Thief and the Dogs … I can't confirm
+    # whether this copy is a translation» (the fact said «not translated into Arabic»): a copy in another language than the work's own
+    # recorded language is a translation from it
+    if edition != "ar" and orig and orig not in (edition, "other"):
+        return (f"A {LANG_NAMES_EN.get(edition, edition)} translation (originally written in {LANG_NAMES_EN.get(orig, orig)})"
+                if language == "en" else
+                f"نسخة باللغة {LANG_NAMES.get(edition, edition)} مترجمة عن {LANG_NAMES.get(orig, orig)} (لغة العمل الأصلية)")
     if language == "en":
         if edition != "ar":
             return f"A {LANG_NAMES_EN.get(edition, edition)}-language book (not translated into Arabic)"
@@ -3907,7 +5198,17 @@ def name_as_likeness(ask, message):
                     before = m.split(" " + w, 1)[0] if (" " + w) in m else ""
                     if _LIKENESS_LEAD.search(before + " "):
                         return True
+                    # QADFIX54 (QAD 2026-11-29 case 1.2, medium): «هي تقرا لأجاثا كريستي عادي، عندكم شي بنفس الجو؟» → two books ABOUT Christie:
+                    # the likeness said after the name («بنفس الجو / الأسلوب / النوع»، «زيها / مثلها»، "in the same vein") is a likeness too
+                    after = m.split(w, 1)[1] if w in m else ""
+                    if _LIKENESS_AFTER54.search(" " + after + " "):
+                        return True
     return False
+
+
+_LIKENESS_AFTER54 = re.compile(r" (?:[بل]?نفس|زي|مثل|يشبه|تشبه|شبه|قريب من|على) (?:ال)?(?:جو|اجواء|اسلوب|نوع|طريقه|ستايل|نمط|طابع|مستوي)(?: |$)"
+                               r"|(?:^| )(?:زيها|زيه|مثلها|مثله|يشبهها|يشبهه|تشبهها|تشبهه|شبهها|شبهه|من نوعها|من نوعه)(?: |$)"
+                               r"|same (?:vibe|style|feel|kind|type|genre)|in the same vein|similar|like (?:her|his|hers|them)(?: |$)")
 
 
 def books_about_person(author_request, all_books, limit=6):
@@ -4031,7 +5332,10 @@ def same_book_editions(book, all_books, exclude=()):
 _EDITION_WORDS1115 = {normalize(w) for w in (
     "غلاف لين قاسي فاخر فاخرة مقوى مقوي ورقي كرتوني كرتون عادي عادية فني جلد جلدي مذهب ملون ملونة بالعلبة العلبة علبة بعلبة مع "
     "صندوق بالصندوق بوكس طبعة الطبعة طبعه جديدة خاصة فاخره نسخة اهداء هدية "
-    "hardcover hardback paperback softcover soft hard cover luxurious luxury deluxe edition special box boxed in with a the gift new"
+    "hardcover hardback paperback softcover soft hard cover luxurious luxury deluxe edition special box boxed in with a the gift new "
+    # QADFIX40 (QAD 2026-11-15 case 47.2, minor): «The Camel through the Ages - Paperback Public Edition» / «- Golden Luxury with Box» and
+    # «الجمل عبر العصور - ذهبي فاخر» came as cards of their own beside their work
+    "public golden gold standard ذهبي ذهبيه ذهبية"
 ).split()}
 _YEAR1115 = re.compile(r"^(?:1[5-9]|20)\d\d$")
 
@@ -4392,10 +5696,86 @@ _ANY_LANG30 = re.compile(r" (?:بال)?(?:عربي|عربيه|العربي|ال�
                          r"| (?:بال)?(?:انجليزي|انجليزيه|انقليزي)\s+(?:او|ولا|و|or|and)\s+(?:بال|ال)?(?:عربي|عربيه)(?= ).*(?:ما تفرق|ماتفرق|ما يفرق|مو مهم|ما يهم|عادي|either|any)"
                          r"| (?:arabic or english|english or arabic|either language|any language|اي لغه|ايه لغه|اللغه ما تفرق|اللغه مو مهمه|اللغه ما تهم) ")
 
+# QADFIX52 (QAD 2026-11-27 case 18.2, medium): "Something shorter, and it doesn't have to be in English" → "The visitor wants copies in
+# English" and two English romances: a copy language said only to lift it («مو لازم بالانجليزي»، «مو شرط انجليزي»، "doesn't have to be in
+# English", "not necessarily English", "no need for English") is no wish for it — the copies of any language come
+_LANG_LIFT52 = re.compile(r"(?:^| )(?:مو|مب|مش|موب|ما|ماهو|مهو) ?(?:لازم|شرط|ضروري|مشروط|مهم|يشترط|بالضروره)(?: (?:تكون|يكون|انها|انه|ان))? "
+                          r"(?:ب|بال|ال)?(?:لغه )?(?:ال)?(انجليزي|انجليزيه|انقليزي|انقليزيه|انكليزي|انكليزيه|انجلش|عربي|عربيه)(?= |$)"
+                          r"|(?:^| )(?:doesn t|does not|don t|do not|needn t|need not) (?:have to|need to)? ?(?:be )?(?:in )?(english|arabic)(?= |$)"
+                          r"|(?:^| )(?:not necessarily|no need for|it needn t be|needn t be) (?:in )?(english|arabic)(?= |$)"
+                          r"|(?:^| )(english|arabic) (?:or not|is not a must|isn t a must|not required)(?= |$)"
+                          # (case 5.2: «تبي تنانين أكثر، وعادي لو بالانجليزي» — English allowed, not asked for: the copies of either language)
+                          r"|(?:^| )و?(?:عادي لو|عادي حت[يى] لو|عادي ولو|حت[يى] لو|ولو|لو كان|لو كانت|ما عندي مانع|ما عندنا مانع|مافي مانع|ما فيه مانع"
+                          r"|مافي مشكله|ما فيه مشكله|ما يضر|ماعليه لو) (?:يكون |تكون |كان |كانت )?(?:ب|بال|ال)?"
+                          r"(انجليزي|انجليزيه|انقليزي|انقليزيه|انكليزي|انجلش|عربي|عربيه)(?= |$)"
+                          r"|(?:^| )(?:fine|ok|okay|no problem) (?:if|even if) (?:it s |it is )?(?:in )?(english|arabic)(?= |$)"
+                          r"|(?:^| )(?:even if|even) (?:it s |it is )?(?:in )?(english|arabic)(?= |$)")
+
+
+def lang_lifted52(text):
+    """QADFIX52: "en" / "ar" when the message lifts a copy language («مو لازم بالانجليزي»، "doesn't have to be in English"), else None."""
+    t = " " + " ".join(normalize(re.sub(r"[؟?!.،,’']", " ", str(text or ""))).lower().split()) + " "
+    m = _LANG_LIFT52.search(t)
+    if not m:
+        return None
+    w = next(g for g in m.groups() if g)
+    return "en" if w.startswith(("ان", "english")) else "ar"
+
+
+def lang_allowed52(text):
+    """QADFIX52b: "en" / "ar" when the lift is only an allowance («عادي لو انجليزي»، «ولو انجليزي»، "fine if it's in English"), else None.
+    `wanted_edition` keeps reading such an allowance as the copy language named (QAD5 ج1 / م1, QADFIX5 #3: «أبي كتاب خطوة بخطوة، عادي لو
+    إنجليزي» — the English copies are looked at too); the chat path does not narrow the candidates to it (case 5.2: «جم الزر» in Arabic stays)."""
+    t = " " + " ".join(normalize(re.sub(r"[؟?!.،,’']", " ", str(text or ""))).lower().split()) + " "
+    m = _LANG_LIFT52.search(t)
+    if not m or not any(m.groups()[4:]):
+        return None
+    w = next(g for g in m.groups()[4:] if g)
+    return "en" if w.startswith(("ان", "english")) else "ar"
+
+
+# QADFIX41 (QAD 2026-11-16 case 7.2, grave): «والعربية بكم؟» right after «عندكم Men in the Sun بالإنجليزي؟» (Arabic copies only) →
+# the price of the English card shown beside it: the copy language named as the follow-up's own noun («والعربية / وبالعربي /
+# والإنجليزي») is the copy asked now, not the language of the message before
+_LANG_NOUN41 = {"ar": {"العربيه", "العربي", "بالعربيه", "بالعربي", "arabic"},
+                "en": {"الانجليزيه", "الانجليزي", "بالانجليزيه", "بالانجليزي", "الانقليزيه", "الانقليزي", "بالانقليزيه", "بالانقليزي",
+                       "english"}}
+_LEAD41 = {"طيب", "طب", "زين", "اوكي", "اوك", "حسنا", "و", "اما", "وبالنسبه", "بالنسبه", "ل", "عن", "وعن", "وش", "شو", "ايش", "كم",
+           "النسخه", "والنسخه", "الطبعه", "والطبعه", "and", "what", "about", "the", "how", "much", "is"}
+_KIND41 = re.compile(r"(?:^| )(?:ال|و|ف|بال)?(?:روايه|روايات|كتاب|كتب|قصص|قصه|ادب|شعر|ديوان|كاتب|كتاب|مؤلف|لغه|novel|novels|book|books)(?= |$)")
+
+
+def copy_lang_followup41(text):
+    """-> "ar" / "en" / None: a short follow-up whose first word (after «طيب / و / وش عن …») is the copy language as a noun
+    («والعربية بكم؟»، «وبالعربي؟»، «طيب الإنجليزية كم سعرها؟»، "and the arabic one?"). Not a kind of book («والرواية العربية»،
+    «الأدب الإنجليزي»), a subject («اللغة العربية») or a longer message."""
+    words = normalize(text).split()
+    if not words or len(words) > 7 or _KIND41.search(" ".join(words)):
+        return None
+    for w in words:
+        if w in _LEAD41:
+            continue
+        for v in (w, w[1:] if w[:1] in ("و", "ف") else w):
+            for code, forms in _LANG_NOUN41.items():
+                if v in forms:
+                    return code
+        return None
+    return None
+
+
+_EDITION46 = {
+    "en": re.compile(r" (?:ب|و|وب)?(?:ال)?(?:نسخه|نسخ|طبعه|طبعات|اصدار|ترجمه) (?:ال)?(?:انجليزي|انقليزي|انكليزي|انجليزيه|انقليزيه|انكليزيه|انجلش|english) "
+                     r"| (?:ب|و|وب)?(?:ال)?(?:نسخه|نسخ|طبعه) (?:باللغه|بلغه|اللغه) (?:ال)?(?:انجليزيه|انقليزيه|انكليزيه) "),
+    "ar": re.compile(r" (?:ب|و|وب)?(?:ال)?(?:نسخه|نسخ|طبعه|طبعات|ترجمه) (?:ال)?(?:عربي|عربيه) "
+                     r"| (?:ب|و|وب)?(?:ال)?(?:نسخه|نسخ|طبعه) (?:باللغه|بلغه|اللغه) (?:ال)?عربيه "),
+}
+
 
 def wanted_edition(text, language="ar"):
     """-> "en" / "ar" / None. In the English chat «English novels» means books in English."""
     words = normalize(text).split()
+    if lang_lifted52(text) and not lang_allowed52(text):
+        return None   # QADFIX52 (case 18.2): «مو لازم بالانجليزي», "doesn't have to be in English" (an allowance «عادي لو انجليزي» still names it)
     if _ANY_LANG30.search(" " + " ".join(words) + " "):
         return None   # QADFIX30 m8 (QAD 2026-11-07 case 42.1): «بالعربي او انجليزي ما تفرق» — either language
     # «رواية انجليزية مترجمة» names the original language: only an explicit copy wish («بالانجليزي، نسخة انجليزية») counts then
@@ -4415,6 +5795,12 @@ def wanted_edition(text, language="ar"):
                 _refused35.add("en")
             elif w in ("arabic", "عربي", "عربيه", "العربي", "العربيه"):
                 _refused35.add("ar")
+    # QADFIX46 (QAD 2026-11-21 case 35, grave): «ابي Nineteen Eighty-Four بالنسخة الانقليزية» → the Arabic card: «بالنسخة / بالطبعة / النسخة
+    # الانقليزية / الإنجليزية / الانكليزية / العربية» (with or without «ال» and «بـ») is the copy's language in every spelling
+    _flat46 = " " + " ".join(words) + " "
+    for code, rx in _EDITION46.items():
+        if code not in _refused35 and rx.search(_flat46):
+            return code
     for code, phrases in _EDITION.items():
         if code in _refused35:
             continue
@@ -4503,31 +5889,185 @@ _DECADES_EN = {"twenties": 1920, "thirties": 1930, "forties": 1940, "fifties": 1
 
 
 # QADFIX25 (QAD 2026-10-31, case 49.1, grave): «الأدب الفيكتوري»، «القرن التاسع عشر» are first-publication years
-_ERA_WORD = re.compile(r"(?:^| )(?:ال)?(?:فيكتوري|فكتوري|فيكتوريه|فكتوريه)(?: |$)|victorian")
-_CENTURY = re.compile(r"(?:^| )(?:ال)?قرن (?:ال)?(ثامن عشر|تاسع عشر|عشرين|العشرين|سابع عشر)(?: |$)|(?:^| )(17|18|19)(?:th)? century")
+_ERA_WORD = re.compile(r"(?:^| )(?:ال)?(?:فيكتوري|فكتوري|فيكتوريه|فكتوريه)(?: |$)|victorian"
+                       # QADFIX48 (QAD 2026-11-23 case 39.1, medium; back from QADFIX42 (c) / DECIDE1118): «رواية من أيام الملكة فكتوريا» →
+                       # Melville (American, 1853) and Dostoevsky (Russian, 1862): an era named by its ruler, not by the adjective
+                       r"|(?:^| )[وبل]?(?:ال)?(?:ايام|عصر|عهد|زمن|حكم|فتره|حقبه) (?:ال)?(?:ملكه )?(?:فيكتوريا|فكتوريا)(?: |$)"
+                       r"|queen victoria|victoria'?s (?:reign|era|time|times|day|days|england|britain)")
+_CENTURY = re.compile(r"(?:^| )(?:ال)?قرن (?:ال)?(ثامن عشر|تاسع عشر|عشرين|العشرين|سابع عشر)(?: |$)|(?:^| )(17|18|19|20)(?:th)?[- ]century")
 _CENTURY_START = {"سابع عشر": 1601, "ثامن عشر": 1701, "تاسع عشر": 1801, "عشرين": 1901, "العشرين": 1901,
-                  "17": 1601, "18": 1701, "19": 1801}
+                  "17": 1601, "18": 1701, "19": 1801, "20": 1901}   # QADFIX44: "early 20th-century"
+
+
+# QADFIX44 (QAD 2026-11-19 case 43.1, grave): «كتب عربية من عصر النهضة، أوائل القرن العشرين» → «ما لقينا من الأدب العربي كتابًا عن عصر
+# النهضة» + two translated studies, while «الأيام» (1927)، «العبرات» (1915)، المازني، «ملوك العرب» (1924) are in stock: the Arabic Nahda named
+# as a time of writing is a range of first-publication years (≈1850–1940), never a subject searched by its words; a part of a century
+# («أوائل / منتصف / أواخر القرن …»، "early 20th century") narrows the century. The European Renaissance («عن عصر النهضة»، «النهضة
+# الأوروبية»، "Renaissance") stays a subject
+_NAHDA44 = re.compile(r"(?:^| )(?:[وبلف]|من |في )?(?:ال)?(?:عصر|ادب|رواد|جيل|ادباء|كتاب|كتب|زمن|فتره|حقبه|مرحله) (?:ال)?نهضه(?: (?:ال)?عربيه)?(?= |$)"
+                      r"|(?:^| )(?:[وبلف])?(?:ال)?نهضه (?:ال)?(?:عربيه|ادبيه)(?= |$)|(?:^| )(?:the )?(?:arab |arabic )?nahda(?= |$)|arab(?:ic)? renaissance")
+_NAHDA_NOT44 = re.compile(r"(?:^| )(?:عن|حول|about) (?:(?:ال)?(?:عصر|فتره|حقبه) )?(?:ال)?نهضه|(?:ال)?نهضه (?:ال)?(?:اوروبيه|اوربيه|الاوروبيه|ايطاليه|الايطاليه)"
+                          r"|(?:^| )(?:اوروبا|اوربا|ايطاليا|ايطالي|اوروبي)(?= |$)|european|italian")
+_ARABIC_CTX44 = re.compile(r"(?:^| )(?:[وبل])?(?:ال)?(?:عربي|عربيه|عرب|مصري|مصريه|شامي|شاميه)(?= |$)|(?:^| )arab|arabic")
+_CENT_PART44 = re.compile(r"(?:^| )(?:في |من )?(اوائل|بدايه|بدايات|مطلع|اول|اواسط|منتصف|وسط|اواخر|نهايه|نهايات|اخر) (?:ال)?قرن "
+                          r"|(?:^| )(?:the )?(early|mid|late)[- ](?:17|18|19|20)(?:th)?[- ]century")
+_CENT_SPAN44 = {"اوائل": (0, 34), "بدايه": (0, 34), "بدايات": (0, 34), "مطلع": (0, 34), "اول": (0, 34), "early": (0, 34),
+                "اواسط": (30, 69), "منتصف": (30, 69), "وسط": (30, 69), "mid": (30, 69),
+                "اواخر": (65, 99), "نهايه": (65, 99), "نهايات": (65, 99), "اخر": (65, 99), "late": (65, 99)}
+
+
+# QADFIX44 (cases 35.2 / 41.2): a story-like telling asked («بأسلوب قصصي»، «سرد قصصي»، «على شكل قصة»، "storytelling")
+_STORY44 = re.compile(r"(?:^| )(?:[بو]|وب)?(?:ال)?(?:اسلوب|طريقه|شكل|نمط|صيغه) (?:ال)?(?:قصصي|قصصيه|حكائي|حكائيه|سردي|سرديه|روائي|روائيه|قصه|حكايه)(?= |$)"
+                      r"|(?:^| )[وب]?(?:ال)?سرد (?:ال)?(?:قصصي|حكائي|روائي)(?= |$)"
+                      r"|(?:^| )(?:على|ع|ب) (?:شكل|هيئه|طريقه) (?:قصه|قصص|حكايه|حكايات|روايه)(?= |$)"
+                      r"|storytelling|story-telling|narrative (?:style|form|history|non-?fiction)|reads? like a (?:novel|story)"
+                      r"|told (?:as|like) a story|in (?:a )?story form")
+_STORY_FORMS44 = {"رواية", "قصص قصيرة", "سيرة ذاتية", "أدب رحلات", "قصص مصورة"}
+
+
+def story_style44(text):
+    """QADFIX44 (cases 35.2 / 41.2): «بأسلوب قصصي»، «سرد قصصي مو دراسات»، "in a storytelling way" -> True."""
+    return bool(_STORY44.search(" " + " ".join(normalize(re.sub(r"[؟?!.،,]", " ", text or "")).split()).lower() + " "))
+
+
+def nahda_said44(text):
+    """QADFIX44 (case 43.1): the Arabic Nahda named as a time of writing -> (1850, 1940), else None."""
+    t = " " + " ".join(normalize(text or "").split()).lower() + " "
+    if not _NAHDA44.search(t) or _NAHDA_NOT44.search(t):
+        return None
+    if not (_ARABIC_CTX44.search(t) or re.search(r"نهضه (?:ال)?عربيه|nahda|arab(?:ic)? renaissance", t)):
+        return None
+    return 1850, 1940
 
 
 def era_said(text):
-    """«الأدب الفيكتوري» -> (1837, 1901); «القرن التاسع عشر» -> (1801, 1900); else None."""
+    """«الأدب الفيكتوري» -> (1837, 1901); «القرن التاسع عشر» -> (1801, 1900); else None.
+    QADFIX44: «أوائل القرن العشرين» -> (1901, 1935); «أدب النهضة العربية» -> (1850, 1940); both -> the years they share."""
     t = " ".join(normalize(text or "").split())
     if _ERA_WORD.search(" " + t + " "):
         return 1837, 1901
+    nahda = nahda_said44(t)
+    spans = _century_spans45(t)
+    if spans:
+        lo, hi = min(s[0] for s in spans), max(s[1] for s in spans)
+        if nahda and max(lo, nahda[0]) <= min(hi, nahda[1]):
+            return max(lo, nahda[0]), min(hi, nahda[1])
+        return lo, hi
     m = _CENTURY.search(" " + t + " ")
     if m:
         start = _CENTURY_START[m.group(1) or m.group(2)]
-        return start, start + 99
-    return None
+        lo, hi = start, start + 99
+        p = _CENT_PART44.search(" " + t.lower() + " ")
+        if p:
+            a, b = _CENT_SPAN44[p.group(1) or p.group(2)]
+            lo, hi = start + a, start + b
+        if nahda and max(lo, nahda[0]) <= min(hi, nahda[1]):
+            return max(lo, nahda[0]), min(hi, nahda[1])
+        return lo, hi
+    return nahda
+
+
+# QADFIX45 (QAD 2026-11-20 case 5.1, grave; the QADFIX44 43.1 family): «ادب من جيل النهضة العربية، شي من اواخر القرن التاسع عشر ومطلع
+# العشرين» → Chekhov and Conan Doyle: only «اواخر القرن التاسع عشر» was read (1866–1900, few Arabic works) and the second part was lost.
+# Each century said, with its own part («اواخر القرن التاسع عشر»، «ومطلع العشرين» / «وبداية القرن العشرين»، "late 19th and early 20th
+# century"), is a span; the years asked run from the first to the last. A part without «قرن» counts only after a century was said
+# («شاب في مطلع العشرين» alone is an age, not years)
+_CENT_NAME45 = r"(ثامن عشر|تاسع عشر|عشرين|سابع عشر|17|18|19|20)"
+_CENT_PARTS45 = r"(اوائل|بدايه|بدايات|مطلع|اول|اواسط|منتصف|وسط|اواخر|نهايه|نهايات|اخر)"
+_CENT_AR45 = re.compile(r"(?:^| )(?:[وف]?(?:في|من|الى|حتى|بين) )?(?:[وب]?" + _CENT_PARTS45 + r" )?[وب]?(?:ال)?قرن (?:ال)?" + _CENT_NAME45 + r"(?= |$|،)")
+_CENT_AR2_45 = re.compile(r"(?:^| )[وب]?(?:الى |حتى )?(?:ال)?" + _CENT_PARTS45 + r" (?:ال)?" + _CENT_NAME45 + r"(?= |$|،)")
+_CENT_EN45 = re.compile(r"(?:(early|mid|late)[- ])?(?<!\d)(17|18|19|20)(?:(?:th)?[- ]centur(?:y|ies)|th(?= and | to |, | or |-))")
+_CENT_START45 = {"سابع عشر": 1601, "ثامن عشر": 1701, "تاسع عشر": 1801, "عشرين": 1901, "17": 1601, "18": 1701, "19": 1801, "20": 1901}
+
+
+_LIT45 = {"رواية", "قصص قصيرة", "سيرة ذاتية", "شعر", "أدب", "مقالات", "أدب رحلات", "مسرح", "مسرحية"}
+
+
+def _century_spans45(t):
+    """QADFIX45: every century said with its own part -> [(lo, hi), ...] ([] when no century, or only one plain century)."""
+    t = " " + " ".join((t or "").split()).lower() + " "
+    out = []
+    ar = list(_CENT_AR45.finditer(t))
+    if ar:
+        for m in ar:
+            s = _CENT_START45[m.group(2)]
+            a, b = _CENT_SPAN44.get(m.group(1) or "", (0, 99))
+            out.append((s + a, s + b))
+        taken = {m.start(2) for m in ar}
+        for m in _CENT_AR2_45.finditer(t):
+            if m.start(2) not in taken and not any(x.start() <= m.start() < x.end() for x in ar):
+                s = _CENT_START45[m.group(2)]
+                a, b = _CENT_SPAN44[m.group(1)]
+                out.append((s + a, s + b))
+    if re.search(r"centur(?:y|ies)", t):
+        e = re.sub(r"\beighteenth\b", "18th", re.sub(r"\bnineteenth\b", "19th", re.sub(r"\btwentieth\b", "20th", t)))
+        for m in _CENT_EN45.finditer(e):
+            s = _CENT_START45[m.group(2)]
+            a, b = _CENT_SPAN44.get(m.group(1) or "", (0, 99))
+            out.append((s + a, s + b))
+    return out if len(out) >= 2 else []
+
+
+# QADFIX51 (QAD 2026-11-26 case 33.1, grave): «رواية من الخمسينات أو الستينات لكاتب عراقي» → «ما لقيت» while «النخلة والجيران» (1965) is in
+# stock: only the first decade was read (1950–1959). Every decade said is read — joined by «أو / و / ولا / إلى / لين / حتى / بين … و»، "or /
+# and / to / through" they are one wish, their union; "the 50s" / «الـ60s» / «1950s» are decades too
+_DEC_TOKEN51 = re.compile(r"(?:^| )[وبل]?(?:ال)?(عشرين|ثلاثين|اربعين|خمسين|ستين|سبعين|ثمانين|تسعين)(?:ات|يات)(?= |$)"
+                          r"|(?:^| )(?:the )?(twenties|thirties|forties|fifties|sixties|seventies|eighties|nineties)(?= |$)"
+                          r"|(?:^| )[وبل]?(?:ال)?(1[89][0-9]0)(?:s|ات|يات)(?= |$)"
+                          r"|(?:^| )(?:the |[وبل]?ال)?'?([2-9]0)'?s(?= |$)")
+_DEC_JOIN51 = {normalize(w) for w in "او أو ولا و الى إلى الي لين لغايه لغاية حتى وحتى ثم or and to through till until - – & والى وإلى".split()}
+_DEC_SPAN51 = {normalize(w) for w in "الى إلى الي لين لغايه لغاية حتى وحتى to through till until - – والى وإلى".split()}
+
+
+def decades_said51(text):
+    """QADFIX51: the decades said together in a text -> (sorted starts, True when said as a span «بين / من … إلى»), else ([], False).
+    Decades apart («من الخمسينات، مو السبعينات») are not joined: only the first is read, as before."""
+    t = " ".join(normalize(re.sub(r"[؟?!.،,]", " ", text or "")).lower().split())
+    ms = list(_DEC_TOKEN51.finditer(t))
+    if not ms:
+        return [], False
+    def _start(m):
+        if m.group(1):
+            return _DECADES[m.group(1)]
+        if m.group(2):
+            return _DECADES_EN[m.group(2)]
+        if m.group(3):
+            return int(m.group(3))
+        return 1900 + int(m.group(4))
+    starts, span = [_start(ms[0])], False
+    for prev, m in zip(ms, ms[1:]):
+        gap = t[prev.end():m.start()].split()
+        # «والستينات»: the «و» is on the decade itself
+        if m.group(0).strip()[:1] == "و" and not gap:
+            starts.append(_start(m))
+            continue
+        if gap and len(gap) <= 2 and all(w in _DEC_JOIN51 or w in ("the", "ال") for w in gap):
+            span = span or any(w in _DEC_SPAN51 for w in gap)
+            starts.append(_start(m))
+            continue
+        break
+    pre = t[:ms[0].start()].split()[-1:] if ms[0].start() else []
+    if len(starts) > 1 and pre and pre[0] in ("بين", "between"):
+        span = True   # («من الخمسينات أو السبعينات» is «of» those decades; «من … إلى» is a span by its «إلى»)
+    return sorted(set(starts)), span
+
+
+def decade_gaps51(text):
+    """QADFIX51: the decades left out between two decades joined by «أو / و» («الخمسينات أو السبعينات» -> [(1960, 1969)])."""
+    starts, span = decades_said51(text)
+    if len(starts) < 2 or span:
+        return []
+    return [(s, s + 9) for s in range(starts[0], starts[-1] + 1, 10) if s not in starts]
 
 
 def decade_said(text):
-    """«في الستينات»، «الستينيات»، "the sixties", «1960s» -> (1960, 1969); else None."""
-    m = _DECADE_RX.search(" ".join(normalize(text).split()))
-    if not m:
+    """«في الستينات»، «الستينيات»، "the sixties", «1960s» -> (1960, 1969); else None.
+    QADFIX51: decades said together are their union — «الخمسينات أو الستينات» -> (1950, 1969), «بين الخمسينات والسبعينات» -> (1950, 1979)
+    (with «أو / و» and a decade between them left out, see decade_gaps51)."""
+    starts, _span = decades_said51(text)
+    if not starts:
         return None
-    start = _DECADES.get(m.group(1) or "") or _DECADES_EN.get(m.group(2) or "") or int(m.group(3))
-    return start, start + 9
+    return starts[0], starts[-1] + 9
 
 
 def decade_only29(phrase):
@@ -4589,6 +6129,52 @@ def place_alias29(phrase):
     return phrase
 
 
+# QADFIX42 (QAD 2026-11-17 case 29.2): eras named by their rulers -> the place whose history they are (searched beside the era)
+_ERA_PLACE42 = [(re.compile(r" (?:ملوك|دول|دويلات|ممالك|عصر|عهد|زمن|فتره|حقبه) (?:ال)?طوائف | taifas? (?:kings|kingdoms|period|era) "
+                            r"| (?:kings|kingdoms|period|era) of (?:the )?taifas? "), "الأندلس")]
+
+
+def era_place42(phrase):
+    """«ملوك الطوائف» -> «الأندلس»; «الطوائف الدينية» -> None (QADFIX42)."""
+    t = " " + " ".join(normalize(re.sub(r"[؟?!.،,«»]", " ", phrase or "")).split()).lower() + " "
+    if "اندلس" in t:
+        return None   # the place is named already
+    for rx, to in _ERA_PLACE42:
+        if rx.search(t):
+            return to
+    _p18 = era_places1118(phrase)
+    return _p18[0] if _p18 else None
+
+
+# DECIDE1118 (Ibrahim «نعم» 2026-11-18 on QADFIX42 (c)): a short list more of eras named by their rulers -> their places, searched beside
+# the era as «ملوك الطوائف» -> «الأندلس» is. A plural of the dynasty («المرابطون»، «العباسيين»، «بني أمية») is the era by itself; an
+# adjective of it («العباسي»، «الفاطمية») only beside an era word («العصر / الدولة / الخلافة / عهد …»: «العباسي» alone may be a name)
+_ERA18 = r"(?:ال)?(?:عصر|عهد|زمن|دوله|دول|خلافه|حقبه|فتره|ايام|تاريخ|حكم|سلطنه|امبراطوريه|era|period|dynasty|caliphate|empire)"
+_ERA_PLACES1118 = [
+    (r"(?:ال)?مرابطون|(?:ال)?مرابطين|almoravids?", r"(?:ال)?مرابطي|(?:ال)?مرابطيه", ["الأندلس", "المغرب"]),
+    (r"(?:ال)?موحدون|almohads?", r"(?:ال)?موحدي|(?:ال)?موحديه|(?:ال)?موحدين", ["الأندلس", "المغرب"]),
+    (r"(?:ال)?مماليك|mamluks?|mamelukes?", r"(?:ال)?مملوكي|(?:ال)?مملوكيه", ["مصر", "الشام"]),
+    (r"(?:ال)?عباسيون|(?:ال)?عباسيين|بني (?:ال)?عباس|abbasids?", r"(?:ال)?عباسي|(?:ال)?عباسيه", ["بغداد", "العراق"]),
+    (r"(?:ال)?امويون|(?:ال)?امويين|بني اميه|umayyads?", r"(?:ال)?اموي|(?:ال)?امويه", ["دمشق", "الشام", "الأندلس"]),
+    (r"(?:ال)?فاطميون|(?:ال)?فاطميين|fatimids?", r"(?:ال)?فاطمي|(?:ال)?فاطميه", ["مصر"]),
+    (r"(?:ال)?عثمانيون|(?:ال)?عثمانيين|ال عثمان|ottomans", r"(?:ال)?عثماني|(?:ال)?عثمانيه|ottoman", ["الدولة العثمانية", "تركيا"]),
+]
+_ERA_PLACES1118 = [(re.compile(r" [وبل]?(?:" + plural + r") "), re.compile(r" [وبل]?" + _ERA18 + r" [وبل]?(?:" + adj + r") "), places)
+                   for plural, adj, places in _ERA_PLACES1118]
+
+
+def era_places1118(phrase):
+    """«عصر المرابطين» -> ["الأندلس", "المغرب"]; «الخلافة العباسية» -> ["بغداد", "العراق"]; «العباسي» alone, «الموحدين الدروز» -> []
+    (the places already named in the phrase are left out)."""
+    t = " " + " ".join(normalize(re.sub(r"[؟?!.،,«»()]", " ", phrase or "")).split()).lower() + " "
+    if " دروز " in t or " الدروز " in t:
+        return []
+    for plural, adj, places in _ERA_PLACES1118:
+        if plural.search(t) or adj.search(t):
+            return [p for p in places if " ".join(normalize(p).split()).lower() not in t]
+    return []
+
+
 # «وش الروايات اللي وصلت القائمة القصيرة للبوكر العربية؟»: shortlisted ones (and the winners, which were on
 # it), not the longlist or a prize of the author (QAD 2026-10-15, case 29.1); «الفائزة» = winners only
 _SHORTLIST_RX = re.compile(r"(?:ال)?قائمه (?:ال)?قصيره|shortlist|short list")
@@ -4601,8 +6187,48 @@ _WINNER_RX = re.compile(r"(?:^| )و?(?:ال)?(?:فائزه|فايزه|فائزي
 _PLATFORM = re.compile(r"نتفلكس|نتفليكس|نيتفلكس|نتفلیکس|netflix|شاهد vip|osn|امازون برايم|برايم فيديو|prime video|hbo|ديزني بلس|disney")
 
 
+_NOT_WON40 = re.compile(
+    r"(?:^| )(?:ما|مو|مب|ماهي|لم|ولم|بدون ما|بدون|من غير ما|من غير|من دون ما|من دون|دون ما|دون|بلا|بس ما|لكن ما|وما)"
+    r" ?(?:ال)?(?:فوز|فازت|فاز|فازو|فازوا|فازن|تفوز|يفوز|تفز|يفز|تفوزو|ربحت|ربح|كسبت|كسب|نالتها|نالت|نال|اخذتها|اخذت|اخذها|اخذ"
+    r"|حصلت عليها|حصل عليها)(?: |$)"
+    r"|(?:^| )(?:مافازت|مافاز|مافازو|مافازوا|ماربحت|ماخذت)(?: |$)"
+    r"|(?:^| )(?:ال)?(?:غير|مو) (?:ال)?(?:فائزه|فايزه|فائزين|فايزين|فائز|فايز)(?: |$)"
+    r"|(?:did ?n[o' ]?t|did not|never|not|without|but not) (?:actually )?(?:win|won|winning)(?: |$)|(?:^| )but lost(?: |$)|(?:^| )non[- ]?winn"
+    # QADFIX42 (QAD 2026-11-17 case 12.1, grave): «ترشحت للبوكر … وطلعت من غير الجائزة» — the prize itself behind the negation, no verb
+    r"|(?:^| )(?:بدون|من غير|من دون|دون|بلا|بلاش|ما اخذت|ما اخذ|مااخذت|ما نالت|ما حصلت على|ما حصلت ع|ما فازت ب|ما فاز ب) ?(?:ال)?(?:جائزه|جايزه|جوائز|فوز)(?: |$)"
+    r"|(?:^| )(?:طلعت|طلع|خرجت|خرج|راحت|رجعت|رجع) (?:ب)?(?:ايد|ايدها|يد|يدها|ايديها)? ?(?:فاضيه|خاليه|فاضي|خالي)(?: |$)"
+    r"|(?:^| )(?:خسرت|خسر|خسروا) (?:ال)?(?:جائزه|جايزه|فوز)(?: |$)"
+    r"|(?:^| )(?:ما|مو|لم) (?:اخذت|حصلت|نالت|فازت) (?:شي|شيء|حاجه)(?: |$)"
+    r"|without (?:the |a |any )?(?:prize|award)|(?:lost|missed) (?:out on )?(?:the )?(?:prize|award)|empty[- ]handed"
+    # QADFIX44 (QAD 2026-11-19 case 2.1, grave; the 11-17 12.1 / 11-18 2.2 family): «القائمة القصيرة … بدون الرواية الفايزة» — the
+    # winner named as a book after «بدون / غير / ما عدا / باستثناء / استبعد …» («الرواية الفائزة»، «اللي فازت») is a list without it
+    r"|(?:^| )(?:بدون|من غير|من دون|دون|بلا|غير|ماعدا|ما عدا|عدا|باستثناء|استثناء|بخلاف|استبعاد|استبعد|استبعدي|استبعدوا|اشطب|اشطبي"
+    r"|احذف|احذفي|شيل|شيلي|ابعد|ابعدي|خلاف) (?:(?:ال)?(?:روايه|روايات|كتاب|كتب|عمل|اعمال|نسخه) )?(?:(?:ال)?(?:فائزه|فايزه|فائز|فايز"
+    r"|فائزين|فايزين|فائزات|فايزات)|(?:اللي|الي|التي|الذي|اللى) (?:فازت|فاز|فازو|فازوا|فازن|اخذت|اخذ|نالت|نال)(?: (?:بها|فيها|بالجائزه))?)(?: |$)"
+    r"|(?:except|excluding|exclude|apart from|other than|besides|minus|not counting|leave out|leaving out|skip|skipping|without|but not|not)"
+    r" (?:for )?(?:the )?(?:actual )?(?:winners?|winning (?:novel|book|title|one|entry)|(?:novel|book|one|title)s? that won)(?: |$)")
+_FINAL40 = re.compile(r"(?:^| )(?:مرشحه|مرشح|مرشحات|مترشحه) نهائي|نهائيه|(?:^| )(?:القائمه|قائمه) (?:ال)?نهائيه|finalist|final list")
+# QADFIX42 (case 12.1): the words of a prize wish (nominated / won / the Booker) — such a phrase is never a subject when a prize is asked
+_PRIZE_WISH42 = re.compile(r" (?:[وبل]|لل|ال|بال|وال)?(?:ترشح|الترشح|ترشحت|مرشح|مرشحه|مرشحات|ترشيح|بوكر|البوكر|فوز|الفوز|فازت|فاز|جائزه"
+                           r"|الجائزه|جوائز|قائمه|القائمه|قوائم|القوائم|فائزه|الفائزه|فائز|الفائز|فائزات|الفائزات|نوبل|غونكور|كتارا|زايد|booker|prize|award|nominated|nominee|shortlist|longlist|won) ")
+
+
+def not_won40(text):
+    """QADFIX40 (QAD 2026-11-15, grave 11.1): «كانت مرشحة نهائيًا للبوكر بس ما فازت» — «فازت» behind a negation is a book that did NOT
+    win: it was read as the winners asked (award_results ["winner"]), the shortlisted-only novels were left out and «٠ كتابًا وصل
+    للقوائم» was said with ≈24 in stock."""
+    return bool(_NOT_WON40.search(" ".join(normalize(text).split())))
+
+
 def award_results_said(text):
     t = " ".join(normalize(text).split())
+    if not_won40(t):
+        # the lists only, never a book that won it (honors.matches_award leaves the winners out when «winner» is not asked)
+        if _SHORTLIST_RX.search(t) or _FINAL40.search(t):
+            return ["shortlist"]
+        if _LONGLIST_RX.search(t):
+            return ["longlist", "shortlist"]
+        return ["shortlist", "longlist", "nominated"]
     if _SHORTLIST_RX.search(t):
         return ["shortlist", "winner"]
     if _LONGLIST_RX.search(t):
@@ -4610,6 +6236,32 @@ def award_results_said(text):
     if _WINNER_RX.search(t):
         return ["winner"]
     return None
+
+
+# QADFIX50 (QAD 2026-11-25 case 35.1): «آخر ثلاث سنين»، «خلال السنتين الأخيرة»، «الخمس سنوات الماضية»، "the last 3 years" — the
+# last N years (never an age: chat_rules.strip_durations50)
+_LASTN50 = re.compile(r"(?:^| )(?:(?:في|ب|من|خلال)\s+)?(?:ال)?(?:اخر|خلال)\s+(?:ال)?(?P<n1>" + chat_rules._N50 + r"\s+)?(?:ال)?(?P<u1>سنه|سنين|سنوات|اعوام|عام|سنتين|عامين)(?= |$)"
+                      r"|(?:^| )(?:ال)?(?P<n2>" + chat_rules._N50 + r"\s+)?(?:ال)?(?P<u2>سنتين|عامين|سنوات|سنين|اعوام)\s+(?:ال)?(?:اخيره|ماضيه|الماضيه|الاخيره|اللي فاتت|اللي مضت)(?= |$)"
+                      r"|(?:^| )(?:ال)?(?:سنوات|سنين|اعوام) (?:ال)?(?P<n3>" + chat_rules._N50 + r") (?:ال)?(?:اخيره|ماضيه)(?= |$)"
+                      r"|(?:^| )(?:in |within |over |during |from )?(?:the )?(?:last|past) (?P<n4>" + chat_rules._N50 + r" |two |couple of )?(?P<u4>years?)(?= |$)")
+_BOOK_NOUN50 = re.compile(r"(?:^| )(?:ال)?(?:روايه|روايات|كتاب|كتب|اصدار|اصدارات|قصص|دواوين|ديوان|novels?|books?|titles?)(?: |$)")
+
+
+def last_years50(t):
+    """«آخر ثلاث سنين» -> 3, «السنتين الأخيرة» -> 2, «آخر سنة» -> 1, "the past 5 years" -> 5; else None (t normalized)."""
+    m = _LASTN50.search(" " + t + " ")
+    if not m:
+        return None
+    n = next((g for g in (m.group("n1"), m.group("n2"), m.group("n3"), m.group("n4")) if g), None)
+    unit = next((g for g in (m.group("u1"), m.group("u2"), m.group("u4")) if g), "")
+    if n:
+        n = n.strip()
+        n = {"two": 2, "couple of": 2}.get(n) or (int(n) if n.isdigit() else chat_rules._NUM_WORDS.get(n))
+    elif unit in ("سنتين", "عامين"):
+        n = 2
+    else:
+        n = None   # «آخر سنة» alone may be a subject («آخر سنة في حياته»)
+    return n if n and 2 <= n <= 30 else None
 
 
 def years_said(text):
@@ -4627,6 +6279,13 @@ def years_said(text):
     if _LAST_YEAR.search(t) and (_RELEASE_VERB.search(t) or re.search(r"فاز|فائز|جائز|جوائز|won|prize|published|released", t)):
         y = time.localtime().tm_year - 1
         return y, y
+    _n50 = last_years50(t)
+    if _n50 and (_RELEASE_VERB.search(t) or _NEW_WORD.search(t)
+                 or (_BOOK_NOUN50.search(t) and re.search(r"(?:^| )(?:ال)?(?:اخر|اخيره|ماضيه|last|past)(?: |$)", t)
+                     and not re.search(r"(?:^| )(?:تدور|يدور|احداثها|احداثه|عن|about|set)(?: |$)", t))):
+        # QADFIX50 (case 35.1): «روايات … طلعت آخر ثلاث سنين»، «خلال السنتين الأخيرة»، "the last 3 years" -> (this year - N, this year)
+        y = time.localtime().tm_year
+        return y - _n50, y
     m = _YEAR_BETWEEN.search(t)
     if m:
         a, b = sorted((int(m.group(1)), int(m.group(2))))
@@ -4832,8 +6491,13 @@ _WRITER36 = re.compile(r"(?:^| )(?:[وبل]|ال|لل|وال)?(?:كاتب|كات
                        r"|\b(?:author|writer|novelist|poet|journalist)\b")
 
 
+_PUBLISHED42 = re.compile(r" (?:نشرت|نشر|ونشرت|ونشر|صدرت|صدر|وصدرت|وصدر|طبعت|طبع|وطبعت|نشرها|اصدرت|اصدرها|الصادره|الصادر|المنشوره"
+                          r"|published|printed|publication|publisher|released|issued) ")
+
+
 def _place_text36(text):
-    return " " + " ".join(normalize(re.sub(r"[^\w\s]", " ", str(text or ""))).lower().split()) + " "
+    # QADFIX42: the short vowels go first («نُشرت» was cut into «ن شرت» by the punctuation rule)
+    return " " + " ".join(normalize(re.sub(r"[^\w\s]", " ", re.sub(r"[\u064B-\u065F\u0670\u0640]", "", str(text or "")))).lower().split()) + " "
 
 
 def book_place36(texts):
@@ -4847,6 +6511,13 @@ def book_place36(texts):
                 for m in rx.finditer(tt):
                     before = tt[max(0, m.start() - 24):m.start() + 1]
                     if _WRITER36.search(" ".join(before.split()[-1:]) + " "):
+                        continue
+                    _pw42 = " " + " ".join(tt[max(0, m.start() - 48):m.start() + 1].split()[-4:]) + " "
+                    if (_PUBLISHED42.search(_pw42) and not re.search(r" (?:تدور|احداث|احداثها|احداثه|تجري|تقع|يدور|set|takes) ", _pw42)
+                            # … and «من أصل لبناني» (a character's origin, in the same record) is no setting either
+                            or re.search(r" (?:اصل|اصول|الاصل|الاصول|باصول|origin|descent) $", " " + " ".join(_pw42.split()[-2:]) + " ")):
+                        # QADFIX42 (QAD 2026-11-17 case 23.2, medium): «مدن الملح… نُشرت لأول مرة في لبنان» made it a book «عن لبنان» and
+                        # brought four Beirut books: where a book was published or printed is not where it is set
                         continue
                     if rx is en and re.match(r" ?\w+ (?:author|writer|novelist|poet)\b", tt[m.start():m.start() + 40]):
                         continue   # "an American author"
@@ -4917,9 +6588,11 @@ _NOT_NEW = re.compile(r"(مو|مب|ما|مش|غير) (لازم|شرط|ضروري
 _EDITION_ASK = re.compile(r"(?:احدث|اخر|اجدد|اقدم|كم|اي|وش|ايش) (?:ال)?(?:طبعه|طبعات|نسخه|نسخ|edition|editions)|(?:^| )(?:ال)?طبعات(?: |$)|which edition|latest edition|newest edition")
 
 
-def new_release_wished(user_messages):
+def new_release_wished(user_messages, anchored=None):
     """-> 'said' when the latest message asks for new releases; 'carried' when an earlier one did (the
-    «فاجئيني بكتب جديدة» start button included) and nothing since took it back; else None."""
+    «فاجئيني بكتب جديدة» start button included) and nothing since took it back; else None.
+    anchored (INBOX1115): a callable(index of a visitor message) -> True when that message, after the wish, opened a new
+    request anchored on a book named for its likeness or on an author named (new_request_anchor): the wish ends there."""
     last = " ".join(normalize(user_messages[-1] if user_messages else "").split())
     if _NOT_NEW.search(last) or _EDITION_ASK.search(last):
         # «وش أحدث طبعة منها؟» asks about the editions of one book, not for new releases (QAD 2026-10-15, case 44)
@@ -4931,13 +6604,82 @@ def new_release_wished(user_messages):
     # الكتاب. المفروض يظل عالسياق الا اذا هو الغى السياق او بدأ محادثة جديدة». The «جديدة» wish stays in the conversation's
     # context, through new subjects too, until the visitor takes it back in words («مو لازم جديدة»، «أي سنة»، «حتى القديمة»:
     # _NOT_NEW), removes its badge («صادرة من ٢٠٢٣», drop_context «pubyear») or starts a new chat
-    for t in reversed(earlier):
+    for j in range(len(earlier) - 1, -1, -1):
+        t = earlier[j]
         if _NOT_NEW.search(t):
             return None
         if new_release_said(t) or t in _NEW_START:
             # «هذي مو جديدة» right after: the visitor insists on it
-            return "said" if _NEW_WORD.search(last) else "carried"
+            if _NEW_WORD.search(last):
+                return "said"
+            if anchored is not None and any(anchored(k) for k in range(len(user_messages) - 1, j, -1)):
+                return None
+            return "carried"
     return None
+
+
+# INBOX1115 (library test conversation 2026-11-14 21:44, 0.9.21): «فاجئيني بكتب جديدة» → «أنا الآن أقرأ كتاب مودة الغرباء لمحمد عبدالعزيز
+# الهجين، رشح لي كتاب مشابه» → «من الكتب الصادرة من ٢٠٢٣ أرشّح لك …», then «رشح لي رواية لنجيب محفوظ» → «من الكتب الصادرة من ٢٠٢٣، أرشّح
+# لك …»: the «جديدة» of the first message held a request that names a book to be like or an author. Such a message «يغير الكتاب»
+# (Ibrahim 2026-11-01, CHATFIX31 (3)): it is a new request, and the carried year ends there. A new kind or subject («شي في علم
+# النفس»، «رواية») and the follow-ups of the same request («شي ثاني»، «أقصر»، «غيرها»، «مشابه له» for a book just shown, more by an
+# author just shown) keep it as before.
+_ANCHOR_AUTHOR_PRE = r"(?:^|(?<=[\sلب]))"
+
+
+def new_request_anchor(user_messages, prev_ids, all_books, author_request=None, references=None):
+    """-> callable(i): True when the visitor's message i opens a new request anchored on a book named for its likeness
+    (fallback_like_reference, its title in the message; or the model's reference book of the latest message, its title written
+    there) or on an author named in it (the model's author_request, his name written in that message — «روايةلنجيب محفوظ» too —
+    or an author of ours whose full name is written there, fallback_author). A book or an author of the books shown right before that message is
+    a follow-up of the same request, not a new one. prev_ids[i]: the ids shown right before message i."""
+    names = []
+    if isinstance(author_request, dict) and author_request.get("mode") in ("works", "similar"):
+        names = [author_request.get("full_name"), author_request.get("name_as_written")] + list(author_request.get("aliases") or [])[:8]
+    name_keys = {k for k in (authors.key(n) for n in names if isinstance(n, str)) if len(k) >= 4 and not generic_author(k)}
+    last = len(user_messages) - 1
+    ref_keys = set()
+    for r in references or []:
+        if isinstance(r, dict) and r.get("relation") in (None, "similar", "example") and isinstance(r.get("title"), str):
+            k = chat_rules.title_key(normalize(r["title"]))
+            if len(k) >= 4:
+                ref_keys.add(k)
+    memo = {}
+
+    def _shown(i):
+        ids = [b for b in ((prev_ids[i] if 0 <= i < len(prev_ids) else None) or []) if b in all_books]
+        return set(ids), {authors.key(author_flow.display(all_books[b].get("author") or "")) for b in ids}
+
+    def anchored(i):
+        if i in memo:
+            return memo[i]
+        hit = False
+        if 0 < i <= last:
+            text = user_messages[i] or ""
+            ids_before, authors_before = _shown(i)
+            tk = " " + authors.key(text) + " "
+            for k in name_keys:
+                if k not in authors_before and re.search(_ANCHOR_AUTHOR_PRE + re.escape(k) + r"(?=\s)", tk):
+                    hit = True
+                    break
+            if not hit:
+                # without the model's reading (an earlier message): an author of ours whose full name is written there
+                fa = fallback_author(text, all_books)
+                k = authors.key(fa[0]) if fa else ""
+                if (len(k.split()) >= 2 and not generic_author(fa[0]) and k not in authors_before
+                        and re.search(_ANCHOR_AUTHOR_PRE + re.escape(k) + r"(?=\s)", tk)):
+                    hit = True
+            if not hit:
+                ref = fallback_like_reference(text, all_books, sorted(ids_before))
+                if ref and ref[1] == "named" and not ({b["book_id"] for b in ref[0]} & ids_before):
+                    hit = True
+            if not hit and i == last and ref_keys:
+                mk = " " + chat_rules.title_key(normalize(text)) + " "
+                shown_titles = {chat_rules.title_key(normalize(all_books[b].get("title") or "")) for b in ids_before}
+                hit = any((" " + k + " ") in mk and k not in shown_titles for k in ref_keys)
+        memo[i] = hit
+        return hit
+    return anchored
 
 
 # «جائزة الملك فيصل»: a prize named by the visitor that has no key of its own (QA2 2026-10-09, case 34)
@@ -4976,7 +6718,17 @@ _ADULT_SAID = ["للكبار", "الكبار", "كبار", "لي انا", "لن�
 
 
 _CHILD_REF = ["لها", "له", "لبنتي", "لولدي", "لابني", "لطفلي", "لطفلتي", "للطفل", "للطفله", "للبنت", "للولد",
-              "for her", "for him", "for the child", "for my"]
+              "for her", "for him", "for the child", "for my",
+              # QADFIX46 (QAD 2026-11-21 case 18.3, grave): «لا اقصد كوميكس زي مجلات الأبطال، فيه شي كذا لعمرها؟» for a girl of 8 — «لعمرها»
+              # points at the child (the age was lost and Batman for adults was a card)
+              "لعمرها", "لعمره", "لبنيتي", "لوليدي", "for her age", "for his age",
+              # QADFIX52 (QAD 2026-11-27 case 40.2, medium): «وشي عن قصص الأنبياء لنفس العمر؟» after a children's book → «للطفل ولا للكبار؟»
+              "لنفس العمر", "لنفس السن", "بنفس العمر", "بنفس السن", "لنفس الفئه العمريه", "لهالعمر", "لهذا العمر", "لنفس الطفل",
+              "same age", "for that age", "for this age",
+              # QADFIX53 (QAD 2026-11-28 case 14.2): «ابي شي بالعربي يناسب عمرها بدون محتوى كبار» — her age is the reader's
+              "يناسب عمرها", "يناسب عمره", "تناسب عمرها", "تناسب عمره", "مناسب لعمرها", "مناسب لعمره", "مناسبه لعمرها", "مناسبه لعمره",
+              "يناسب سنها", "يناسب سنه", "تناسب سنها", "مناسب لسنها", "لسنها", "suits her age", "suits his age", "right for her age",
+              "right for his age"]
 
 
 def child_said(text):
@@ -5002,8 +6754,20 @@ _ADULT_READER_WORDS = {"للكبار", "الكبار", "كبار", "adult", "adu
 _LESS_ADULT34 = {"less", "too", "not", "non", "اقل", "زياده", "مره"}
 
 
+# QADFIX53 (QAD 2026-11-28 case 14.2, grave; the school family's third return): the second look rewrote «ابي شي بالعربي يناسب عمرها بدون
+# محتوى كبار» as «… تناسب عمرها وبدون محتوى للكبار» — «وبدون» (the negator with «و») was no negator, so «للكبار» became a grown-up reader:
+# the girl of the 9th grade was dropped and «مدرسة الحمقى» / Törless were offered. «للكبار» after a word for content («محتوى / مشاهد /
+# لقطات / أشياء / ألفاظ / content / scenes») names content, never the reader; a negator keeps its «و / ف» in front
+_ADULT_CONTENT53 = {normalize(w) for w in ("محتوى المحتوى محتويات مشاهد المشاهد مشهد لقطات الفاظ ألفاظ مواضيع موضوعات "
+                                           "content scenes scene material themes language").split()}
+
+
 def _adult_word_said(words, w):
     i = keyword_prefs.find_phrase(words, w)
+    if i >= 0 and w in _ADULT_READER_WORDS and (any(x in _ADULT_CONTENT53 for x in words[max(0, i - 2):i])
+                                                 or any(len(x) > 2 and x[0] in "وف" and x[1:] in _AUDIENCE_NEGATORS
+                                                        for x in words[max(0, i - 3):i])):
+        return False
     return i >= 0 and not (w in _ADULT_READER_WORDS and (_audience_negated(words, i)
                                                           or any(x in _LESS_ADULT34 for x in words[max(0, i - 2):i])))
 
@@ -5029,8 +6793,8 @@ def said_for_adult(user_messages):
 
 # «لبنتي»، «ابني»: a child of the visitor whose age we do not know yet -> ask it (Ibrahim, 2026-10-08)
 # «طفلي» already says «a child»; the age is asked only for a son or a daughter, who may be any age
-_KID_F = ["بنتي", "ابنتي", "بناتي"]
-_KID_M = ["ابني", "ولدي", "اولادي", "عيالي", "ابنائي"]
+_KID_F = ["بنتي", "ابنتي", "بناتي", "بنيتي", "بنوتي"]   # QADFIX46 (case 18.1): «بنيتي مدمنة كوميكس» → her age first
+_KID_M = ["ابني", "ولدي", "اولادي", "عيالي", "ابنائي", "وليدي"]
 AGE_ASK_AR = "كم عمر"
 
 
@@ -5071,6 +6835,24 @@ CHILD_THEMES = {
 
 
 _model_reader_age = threading.local()
+
+
+def model_age_ok50(user_messages, age):
+    """QADFIX50 (QAD 2026-11-25 cases 35.1–35.2): the reader's age the model read is not a child's when the latest message says the book
+    is for the visitor himself («لا مو لطفل، أنا ابي لي»), nor when the conversation says no age but a span of time («آخر ثلاث سنين»)."""
+    if not user_messages:
+        return True
+    try:
+        age = float(age)
+    except (TypeError, ValueError):
+        return True
+    if age < 18 and chat_rules.visitor_reader50(user_messages):
+        return False
+    texts = [" ".join(normalize(t).split()) for t in user_messages]
+    if (any(chat_rules.strip_durations50(t) != t for t in texts) and not any(chat_rules.ages_in(t) for t in user_messages)
+            and not any(re.search(r"(?<!\d)\d{1,2}(?!\d)|عمر|سنه ونص|سنتين|اشهر|شهور", chat_rules.strip_durations50(t)) for t in texts)):
+        return False
+    return True
 
 
 def set_model_reader_age(user_messages, age):
@@ -5134,8 +6916,85 @@ _PARENT_HARM = re.compile(r"مسمم|(?:^| )(?:ال)?مؤذ(?:ون|ين|ي|يه)
 # «سعرها؟»، «بكم؟»، «متى توصلكم؟»: a question about «it», the book just talked about
 # a woman's first name (only to word «كتاباتها» / «كتاباته»)
 _FEMININE_NAME = re.compile(r"^(?:احلام|رضوي|غاده|ليلي|سحر|نوال|اثير|بثينه|رجاء|مي|فدوي|نازك|سعاد|هدي|اليف|ايزابيل|اجاثا|جين|فرجينيا|توني|مارجريت|ماري|اميلي|شارلوت|سيلفيا|جوليا|ايلينا|اليف|اناييس|منى|سلمي|ريم|هيفاء|هيفا|نجوى|سلوى)(?: |$)")
-_PRONOUN_ASK = re.compile(r"(?:^| )(?:سعرها|سعره|بكم|ب كم|كم سعر|كم كان سعر|كم السعر|متى توصل|متى يوصل|متى توصلكم|متى يوصلكم|متى تتوفر|متى يتوفر"
+# (QADFIX57, QAD 2026-12-02 case 9.2: «وبكم؟» — the price words with «و / ف» before them too)
+_PRONOUN_ASK = re.compile(r"(?:^| )[وف]?(?:سعرها|سعره|بكم|ب كم|كم سعر|كم كان سعر|كم السعر|متى توصل|متى يوصل|متى توصلكم|متى يوصلكم|متى تتوفر|متى يتوفر"
                           r"|متى ينزل|متى تنزل|متى بتوصل|متى بيوصل|تقدرون توفرونها|تقدرون توفرونه|توفرونها|توفرونه|how much|when will it)")
+
+# QADFIX46 (case 35): a year written in English words, as in the title "Nineteen Eighty-Four" (our «1984»)
+_EN_TENS46 = {"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90}
+_EN_ONES46 = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9}
+_EN_YEAR46 = re.compile(r"\b(seventeen|eighteen|nineteen|twenty)[\s-]+(" + "|".join(_EN_TENS46) + r")(?:[\s-]+(" + "|".join(_EN_ONES46) + r"))?\b", re.I)
+_PRON_STOP46 = {normalize(w) for w in "كم سعر سعرها سعره بكم اقصد قصدي يعني طيب لا مو النسخه النسخة الكتاب الروايه الرواية هذي هذا اللي الي "
+                "متى توصل يوصل توفرونها وش ايش how much price cost".split()}
+
+
+def _num_title46(text):
+    """"Nineteen Eighty-Four" -> "1984"."""
+    def _y(m):
+        head = {"seventeen": 17, "eighteen": 18, "nineteen": 19, "twenty": 20}[m.group(1).lower()]
+        return str(head * 100 + _EN_TENS46[m.group(2).lower()] + (_EN_ONES46[m.group(3).lower()] if m.group(3) else 0))
+    return _EN_YEAR46.sub(_y, str(text or ""))
+
+
+def _title_said46(message, all_books, ids=None):
+    """Books of ours whose whole title is written in the message (a title of two words or more, a number of three digits or more, or
+    one word of six letters or more), within `ids` when given -> [book]."""
+    mk = " " + chat_rules.title_key(normalize(_num_title46(message))) + " "
+    out = []
+    for k, bids in _fb_title_keys(all_books):
+        if not k or (" " + k + " ") not in mk:
+            continue
+        if not (len(k.split()) >= 2 or (k.isdigit() and len(k) >= 3) or len(k) >= 6):
+            continue
+        out += [all_books[i] for i in bids if i in all_books and (ids is None or i in ids)]
+    return out
+
+
+def pronoun_said46(user_messages, last_ids, all_books, language="ar"):
+    """QADFIX46 (QAD 2026-11-21 cases 26.2 and 35.2–35.3): which copy «ها / it» in a price / arrival question is, when the message
+    itself or the one before says it -> book or None.
+    «كم سعر المصورة؟» after the out-of-stock «اللص والكلاب» and its graphic novel shown: a word only one shown card's title carries;
+    «لا اقصد ١٩٨٤ الانجليزية، كم سعرها؟»: a title of ours named, in the language said; «كم سعرها؟» right after «ابي Nineteen
+    Eighty-Four بالنسخة الانقليزية» showed «1984» and another book: the shown book the visitor's previous message named."""
+    msg = user_messages[-1] if user_messages else ""
+    t = " ".join(normalize(msg).split())
+    if not _PRONOUN_ASK.search(t) or "«" in msg:
+        return None
+    lb = [all_books[i] for i in (last_ids or []) if i in all_books]
+    lang = wanted_edition(msg, language) or copy_lang_followup41(msg)
+    if not lang:
+        _lw = set(t.lower().split())
+        lang = ("en" if _lw & {"الانجليزيه", "الانجليزي", "الانقليزيه", "الانقليزي", "الانكليزيه", "english"} else
+                "ar" if _lw & {"العربيه", "العربي", "arabic"} else None)
+    _lg = lambda b: (b.get("language") or "ar").strip() or "ar"
+    named = [b for b in _title_said46(msg, all_books) if is_available(b)]
+    if named:
+        if lang:
+            named = [b for b in named if _lg(b) == lang] or named
+        shown = [b for b in named if b["book_id"] in (last_ids or [])]
+        named = shown or named
+        if len({b["book_id"] for b in named}) == 1 or len({(chat_rules.title_key(b["title"]), _lg(b)) for b in named}) == 1:
+            return named[0]
+        return None
+    if len(lb) >= 2:
+        words = {strip_al(w) for w in t.split() if w not in _PRON_STOP46 and len(strip_al(w)) >= 4}
+        hits = [b for b in lb if words & {strip_al(w) for w in normalize(re.sub(r"[()\[\]:،,.-]", " ", b.get("title") or "")).split()}]
+        if len(hits) == 1:
+            return hits[0]
+    if len(user_messages) >= 2 and len(lb) >= 2 and len(t.split()) <= 4:
+        prev = [b for b in _title_said46(user_messages[-2], all_books) if is_available(b)]
+        _pl = wanted_edition(user_messages[-2], language)
+        shown_prev = [b for b in prev if b["book_id"] in (last_ids or [])]
+        if not shown_prev:
+            return None   # the title named before was not among the books shown: «ها» is for the model to read
+        if _pl:
+            prev = [b for b in prev if _lg(b) == _pl] or shown_prev   # the copy in the language he asked, shown or not
+        else:
+            prev = shown_prev
+        prev = [b for b in prev if b["book_id"] in (last_ids or [])] or prev
+        if len({b["book_id"] for b in prev}) == 1 or len({(chat_rules.title_key(b["title"]), _lg(b)) for b in prev}) == 1:
+            return prev[0]
+    return None
 
 
 def _chat_audience(user_messages, ai_prefs, author_named, cleared=False):
@@ -5229,6 +7088,7 @@ def publisher_names(all_books):
 _PUB_TRIGGERS = {normalize(w) for w in "دار الدار منشورات مطبوعات إصدارات الإصدارات اصدارات ناشر الناشر نشر إصدار اصدار".split()}
 # QADFIX23 (case 2.1): verbs that say a name is a publisher («مسكلياني تنشر…»)
 _PUB_VERBS = {normalize(w) for w in "تنشر ينشر نشرت نشروا تطبع يطبع طبعت تصدر يصدر أصدرت اصدرت".split()}
+_PUB_THEY46 = {normalize(w) for w in "عندهم عندها حقهم تبعهم اصداراتهم إصداراتهم منشوراتهم كتبهم نشرهم".split()}
 # «شي خفيف من مسكلياني»، «اصدارات تكوين حقت ٢٠٢٦»: a bare name counts only beside a publishing word or
 # when a publisher is already being talked about (QAFIX 2026-10-11, cases 29 and 30)
 _PUB_LOOSE = {normalize(w) for w in "من حقت حق تبع لدى from by".split()}
@@ -5238,12 +7098,22 @@ _PUB_STOPS = {normalize(w) for w in "عندكم عندك موجود موجودة
               "رواية يعني او ولا اللي حقت حق الجديدة الجديد جديد نشر النشر للنشر".split()}
 
 
+_PUB_KINDS48 = {strip_al(normalize(w)) for w in "روايات روايه كتب كتاب اصدارات إصدارات قصص دواوين شعر الكتب الروايات".split()}
+
+
 def find_publisher(unsupported, last_message, all_books, context=False):
     """«دار صفصافة»، «من منشورات الساقي»، «اصدارات تكوين»: a publisher we stock, named with a publishing
     word; with context=True (a publisher is already the subject) also «من مسكلياني».
     -> (key, publisher name as stored) or None (library trial, 2026-10-08)."""
     names = publisher_names(all_books)
     said = [u for u in unsupported if set(normalize(u).split()) & _PUB_WORDS]
+    # QADFIX48 (QAD 2026-11-23 case 12.2, grave): «إصدارات التنوير» in the wishes the search cannot apply is the publisher
+    # «التنوير» (a publishing word that is not «دار» before a stocked name), never a subject «اصدارات»
+    for u in unsupported:
+        _uw = normalize(u).split()
+        for i, w in enumerate(_uw):
+            if keyword_prefs._variants(w) & _PUB_TRIGGERS:
+                said += [" ".join(_uw[i + 1:i + 1 + n]) for n in (3, 2, 1) if _uw[i + 1:i + 1 + n]]
     words = normalize(last_message).split()
     named = False
     for i, w in enumerate(words):
@@ -5258,10 +7128,23 @@ def find_publisher(unsupported, last_message, all_books, context=False):
                 # (QAFIX re-run, case 30); «من التراث» does not, unless a publisher is already the subject
                 if named or context or _pub_distinct(publisher_key(ph), all_books):
                     said.append(ph)
+    # QADFIX48 (replay of QAD 2026-11-23 case 12.1): «وش عند التنوير من روايات؟» — «what does X have of novels» names a house (read as the
+    # subject «التنوير» = the Enlightenment by one interpreter): a stocked publisher's name between «عند / لدى» and «من + a kind of books»
+    for i, w in enumerate(words):
+        if w in ("عند", "لدى", "لدي") and i + 2 < len(words):
+            for n in (3, 2, 1):
+                if i + 1 + n < len(words) and words[i + 1 + n] == "من" and i + 2 + n < len(words) and strip_al(words[i + 2 + n]) in _PUB_KINDS48:
+                    said.append(" ".join(words[i + 1:i + 1 + n]))
     # QADFIX23 (QAD 2026-10-28, case 2.1): «مسكلياني تنشر روايات حلوة، عندكم منها شي؟» — a publisher's own name (no title uses it)
     # with a publishing verb in the message is the publisher asked for, without «دار / من»
-    if any(w in _PUB_VERBS or w[1:] in _PUB_VERBS for w in words if w):
-        for w in words:
+    # QADFIX46 (QAD 2026-11-21 case 27.1, grave): «جداول عندهم كتب فكر وفلسفة حلوة، وش المتوفر منها؟» → «ما لقيت … كتابًا من جداول» (read as
+    # a subject) while 163 thought books of «دار جداول» are in stock: «عندهم / لهم / حقهم / إصداراتهم …» says the name is a house that
+    # has or publishes books, as a publishing verb does (a name after «عن / حول» stays a subject)
+    _they46 = any(w in _PUB_THEY46 for w in words)
+    if any(w in _PUB_VERBS or w[1:] in _PUB_VERBS for w in words if w) or _they46:
+        for wi, w in enumerate(words):
+            if _they46 and wi and words[wi - 1] in ("عن", "حول", "بخصوص"):
+                continue
             for cand in {w, w[1:] if len(w) > 4 and w[0] in "وبل" else w}:
                 if _pub_distinct(publisher_key(cand), all_books):
                     said.append(cand)
@@ -5324,13 +7207,36 @@ _ARAB_NATIONS = {"سعودي": ["السعودية"], "مصري": ["مصر"], "ع
                  "كويتي": ["الكويت"], "اماراتي": ["الإمارات"], "عماني": ["عُمان", "عمان"], "يمني": ["اليمن"],
                  "فلسطيني": ["فلسطين"], "اردني": ["الأردن"], "سوداني": ["السودان"], "ليبي": ["ليبيا"],
                  "قطري": ["قطر"], "بحريني": ["البحرين"], "موريتاني": ["موريتانيا"],
-                 "خليجي": ["السعودية", "الكويت", "الإمارات", "قطر", "البحرين", "عُمان"]}
+                 "خليجي": ["السعودية", "الكويت", "الإمارات", "قطر", "البحرين", "عُمان"],
+                 # QADFIX53 (QAD 2026-11-28 cases 31.1–31.2, grave): «لكاتب سوداني أو إريتري» read Sudan only (Haji Jaber's record says
+                 # «إرتريا»): the nations of the Arab world's edge, in their spellings
+                 "اريتري": ["إرتريا", "إريتريا"], "ارتري": ["إرتريا", "إريتريا"], "ارتيري": ["إرتريا", "إريتريا"],
+                 "صومالي": ["الصومال"], "جيبوتي": ["جيبوتي"], "موريتانى": ["موريتانيا"], "شنقيطي": ["موريتانيا"]}
+# QADFIX53: «قمري» is also «lunar» (التقويم القمري): a Comorian author only with a writer word before it
+_OTHER_NATIONS_53 = {"قمري": ["جزر القمر"]}
+_COUNTRY_SPELL53 = [("إرتريا", "إريتريا", "ارتيريا"), ("عُمان", "عمان"), ("موريتانيا", "موريطانيا"), ("الصومال", "صومال"),
+                    ("جزر القمر", "القمر المتحدة")]
+
+
+def country_spellings53(names):
+    """QADFIX53: the country names with their other spellings («إريتريا» → «إرتريا» too), in order, no repeats."""
+    out = []
+    for n in names or []:
+        for grp in _COUNTRY_SPELL53:
+            if normalize(n) in {normalize(x) for x in grp}:
+                out += [x for x in grp if x not in out]
+                break
+        else:
+            if n not in out:
+                out.append(n)
+    return out
 _OTHER_NATIONS = {"ياباني": ["اليابان"], "روسي": ["روسيا"], "فرنسي": ["فرنسا"], "امريكي": ["الولايات المتحدة"],
                   "بريطاني": ["المملكة المتحدة", "بريطانيا"], "انجليزي": ["المملكة المتحدة", "بريطانيا"],
                   "الماني": ["ألمانيا"], "ايطالي": ["إيطاليا"], "اسباني": ["إسبانيا"], "تركي": ["تركيا"],
                   "ايراني": ["إيران"], "كولومبي": ["كولومبيا"], "برازيلي": ["البرازيل"], "هندي": ["الهند"],
                   "صيني": ["الصين"], "كوري": ["كوريا"], "ارجنتيني": ["الأرجنتين"], "تشيلي": ["تشيلي"],
                   "مكسيكي": ["المكسيك"], "سويدي": ["السويد"], "نرويجي": ["النرويج"], "كندي": ["كندا"]}
+_OTHER_NATIONS.update(_OTHER_NATIONS_53)
 _ABOUT_WORDS = {normalize(w) for w in "عن حول about".split()}
 _WRITER_WORDS = {normalize(w) for w in "كاتب كاتبه كاتبة كتاب كتّاب مؤلف مؤلفه مؤلفة مؤلفين روائي روائيه روائية روائيين اديب اديبه اديبة ادباء شاعر شاعره شاعرة شعراء لكاتب لكاتبه لمؤلف لروائي لاديب لشاعر".split()}
 
@@ -5352,7 +7258,10 @@ for _adj, _names in list(_ARAB_NATIONS.items()) + list(_OTHER_NATIONS.items()):
 _PLACE_NOUNS.update({normalize("الشام"): "شامي", normalize("بلاد الشام"): "شامي", normalize("المغرب العربي"): "مغاربي",
                      normalize("الخليج"): "خليجي", normalize("دول الخليج"): "خليجي", normalize("شمال أفريقيا"): "مغاربي"})
 # «مو مصرية ولا خليجية»، «غير سعودي»، «ما أبي روايات مصرية»: the country is refused, not asked for
-_NATION_NEG = {normalize(w) for w in "مو مب مش مهو موب غير ليس ليست بدون بلا إلا عدا ماعدا not except non".split()}
+# QADFIX41 (QAD 2026-11-16 case 1.2, medium): «وعندكم شي لكاتب كويتي بدل العماني؟» kept Oman beside Kuwait («تغريبة القافر»): the
+# country after «بدل / بدال / بدلًا من / عوض / عوضًا عن / instead of» is the one replaced, not a second wish
+_NATION_NEG = {normalize(w) for w in "مو مب مش مهو موب غير ليس ليست بدون بلا إلا عدا ماعدا not except non "
+                                     "بدل بدال بدلا عوض عوضا instead".split()}
 _NATION_NEG_WANT = re.compile(r"(?:^| )(?:(?:ما|لا) (?:ابي|ابغي|ابغا|اريد|احب|ودي|نبي)|مابي|مابغي|ماابي|ماابغي)(?: \S+){0,2}$")
 _JOIN_WORDS = ("او", "و", "ولا")
 
@@ -5407,6 +7316,21 @@ def _countries_said(text):
             last_end, last_neg = i + span, neg
         i += span
     return out
+
+
+def pub_country45(text, all_books):
+    """QADFIX45 (QAD 2026-11-20 case 25.2, medium): «دار الآداب اللبنانية وش لها عندكم؟» was read as books by Lebanese authors of Dar al-Adab
+    (its 2026 editions by a Moroccan author left out of «أحدث شي نزل منها»): a country adjective right after the publisher named is part
+    of its name -> True (only when the message says no other country)."""
+    fp = find_publisher([], text, all_books)
+    if not fp or not fp[0]:
+        return False
+    t = " ".join(strip_al(w) for w in normalize(re.sub(r"[؟?!.،,:«»()]", " ", text or "")).split())
+    last = strip_al(fp[0].split()[-1])
+    m = re.search(r"(?:^| )[وبل]?" + re.escape(last) + r" (\S+)(?: |$)", t)
+    if not m or not wished_country(m.group(1)):
+        return False
+    return not wished_country(t.replace(m.group(1), " "))
 
 
 def wished_country(text):
@@ -5562,6 +7486,53 @@ def _title_fuzzy(title, mention):
     return hit_t >= max(2, len(tw) - 1) and hit_m >= max(2, len(mw) - 1)
 
 
+_VOL_WORDS47 = {normalize(w) for w in "ج جزء جزءان جزئين جزءين الجزء اجزاء الاجزاء مج مجلد المجلد مجلدات مجلدين من of vol volume volumes part parts".split()}
+_VOL_NUM47 = {normalize(w) for w in "الاول الثاني الثالث الرابع الخامس الأول one two three".split()}
+
+
+def _vol_tail47(tail):
+    """QADFIX47 (case 33.1): the words after a title are a volume mark only («1 3»، «ج1»، «مج 2»، «الجزء الأول»، "Vol. 1")."""
+    ws = normalize(re.sub(r"[().,:،/\-–—\[\]]", " ", tail or "")).lower().split()
+    num = [w for w in ws if re.fullmatch(r"(?:ج|مج)?\d+", w) or w in _VOL_NUM47]
+    return bool(num) and all(w in _VOL_WORDS47 or w in num for w in ws)
+
+
+_PART_OF48 = re.compile(r" (?:جزء|اجزاء|الجزء|مجلد|المجلد) (?:من|ضمن) ")
+
+
+def work_parts48(title, all_books, author_names=None):
+    """QADFIX48 (QAD 2026-11-23 case 3.1): «قصة الحضارة» — a work we stock only as parts published under their own titles (no stocked title
+    is the work). -> the stocked books (2 or more) whose summary says they are from it («القسم الخاص بالصين من «قصة الحضارة»»، «فصول من
+    «قصة الحضارة»»; not «صاحب «قصة الحضارة»»), or, by the author asked for, whose summary says «جزء من …» with the work's own word
+    («جزء من عمل ول ديورانت في تاريخ الحضارة»); else []."""
+    tk = chat_rules.title_key(title or "")
+    if len(tk) < 5 or len(tk.split()) < 2:
+        return []
+    if any(is_available(b) and chat_rules.title_key(b.get("title") or "").startswith(tk) for b in all_books.values()):
+        return []
+    _tw = [g for g in topics.content_words(title) if not ({"قصه", "حكايه", "تاريخ"} & g)]
+    qrx = re.compile(r" (?:من|فصول|اجزاء|جزء|القسم|مجلد|مجلدات|مختارات) qq " + re.escape(tk) + r" qq ")
+    out = []
+    for b in all_books.values():
+        if not is_available(b):
+            continue
+        s = " " + " ".join(normalize(re.sub(r"[«»\"“”]", " qq ", str(b.get("summary") or ""))).lower().split()) + " "
+        if qrx.search(s):
+            out.append(b)
+        elif (author_names and b.get("author") in author_names and _tw and _PART_OF48.search(s)
+              and all(any(f in s.split() for f in g) for g in _tw)):
+            out.append(b)
+    if len(out) < 2:
+        return []
+    return sorted(out, key=lambda b: (b.get("series_position") or 99, b["book_id"]))
+
+
+def _title_covers47(title, mention):
+    """QADFIX47 (case 33.1): every meaningful word of the mention is found in the title."""
+    tw, mw = topics.content_words(title), topics.content_words(mention)
+    return bool(mw) and all(any(f & g for f in tw) for g in mw)
+
+
 _BOOK_DETAIL_WORDS = {normalize(w) for w in (
     "دار نشر النشر ناشر الناشر طبعه طبعة الطبعه الطبعة طبعات الطبعات سعر السعر سعره صفحات الصفحات عدد صفحاته "
     "publisher publishing edition editions price pages").split()}
@@ -5698,7 +7669,11 @@ def match_titles(mentions, all_books, max_rank=3):
                 _form35 = [b for b in all_books.values() if b not in _same and is_available(b) and re.search(r"[(:：]", b.get("title") or "")
                            and chat_rules.title_key(normalize(_head34(b.get("title")))) == _whole]
                 _same = _same[:1] + _form35[:1] + _same[1:]
-            for b in _same[:2]:
+            # QADFIX46 (QAD 2026-11-21 case 35, grave): «1984» is three records (2899 / 2983 Arabic, 5070 English): the first two only left
+            # the English copy out of «ابي Nineteen Eighty-Four بالنسخة الانقليزية» — a copy in stock in another language comes too
+            _l46 = lambda b: (b.get("language") or "ar").strip() or "ar"
+            _same = _same[:2] + [b for b in _same[2:] if is_available(b) and _l46(b) not in {_l46(x) for x in _same[:2]}][:1]
+            for b in _same[:3]:
                 if b["book_id"] not in [x["book_id"] for x in found]:
                     found.append(b)
             continue
@@ -5724,6 +7699,7 @@ def match_titles(mentions, all_books, max_rank=3):
         # ثانية …», «مية عام من العزلة» is «مئة عام من العزلة» (QAFIX 2026-10-11, case 23)
         nm = chat_rules.title_key(nm)
         ranked = []
+        _fs47 = None
         for b in books:
             nt = chat_rules.title_key(b["title"])
             if not nt:
@@ -5737,6 +7713,14 @@ def match_titles(mentions, all_books, max_rank=3):
                 # the visitor's wording of the whole title («لوليتا في طهران» ~ «أن تقرأ لوليتا في
                 # طهران») before a short title the message starts with («لوليتا») (QA 2026-10-08)
                 rank = 0.5
+                if not _title_covers47(nt, nm):
+                    # QADFIX47 (QAD 2026-11-22 case 33.1, grave): «تاريخ الفلسفة الغربية لراسل» → «مو موجود عندنا» while 5379 «تاريخ الفلسفة
+                    # الغربية 1/3» is in stock: «تاريخ الفلسفة مج 9» / «ج11» (one word asked missing) were taken as the visitor's wording and
+                    # came first, two per mention. A title that misses a word asked comes after one that starts with every word asked
+                    if _fs47 is None:
+                        _fs47 = any(is_available(x) and chat_rules.title_key(x["title"]).startswith(nm + " ") for x in books)
+                    if _fs47:
+                        rank = 1.3
             elif nt.startswith(nm + " ") or nm.startswith(nt + " "):
                 # QADFIX11 (QAD 2026-10-21, case 8.3): «حكاية» (one word) is not «حكاية الطفلة الضائعة» asked for
                 rank = 3.5 if (nm.startswith(nt + " ") and len(nt.split()) == 1) else 1
@@ -6212,7 +8196,10 @@ def fallback_similar_books(refs, all_books, shown, cards, message, language="ar"
         series_seen.add(sk) if sk else None
         found.append((b, why, match))
     rel = relations.for_books(sorted(like_ids))
-    rows = sorted((r for rs in rel.values() for r in rs), key=lambda r: -(r.get("confidence") or 0))
+    # QADFIX47 (1984 → «عالم جديد شجاع»): equal strength goes to the work written closest in time to the one named
+    _ly47 = next((first_published(all_books[i]) for i in sorted(like_ids) if i in all_books and first_published(all_books[i])), None)
+    _yd47 = lambda r: (abs((first_published(all_books.get(r.get("target_book_id")) or {}) or 9999) - _ly47) if _ly47 else 0)
+    rows = sorted((r for rs in rel.values() for r in rs), key=lambda r: (-(r.get("confidence") or 0), _yd47(r)))
     for r in rows:
         if r["relation_type"] == "similar" and len(found) < limit:
             _add(r["target_book_id"], (f"Similar to «{t0}»" if en else f"مشابه لـ«{t0}»: {r.get('reason_ar') or ''}".rstrip(": ")),
@@ -6732,6 +8719,26 @@ def reference_matches(ref, all_books, cards, suitable, profiles_format):
                     seen.add(b["book_id"])
     out = out[:3]  # a few by the same author, leaving room for resembling books
     ref_themes = [(t, _words(t)) for t in ref.get("themes") or []]
+    # QADFIX47 (Ibrahim 2026-11-22: «ابغى رواية من نفس الشعور لرواية 1984» → «حكاية الجارية» / «في بلاد الأشياء الأخيرة», never «عالم جديد
+    # شجاع», three editions in stock): two of its editions (2430, 1694) have an empty profile (no moods, no themes), so they never scored.
+    # An edition with an empty profile is read with the profile of another edition of the same work (same author, the same title or one
+    # that begins with it), and equal scores go to the work written closest in time to the one named (1932 / 1949 before 1985 / 1987)
+    _ed47 = {}
+    for _bid47, _c47 in cards.items():
+        _b47 = all_books.get(_bid47)
+        if _b47 and ((_c47 or {}).get("moods") or (_c47 or {}).get("themes")):
+            _ed47.setdefault(normalize(author_flow.display(_b47.get("author"))), []).append((chat_rules.title_key(_b47.get("title") or ""), _c47))
+
+    def _card47(b, card):
+        if (card or {}).get("moods") or (card or {}).get("themes"):
+            return card
+        tk = chat_rules.title_key(b.get("title") or "")
+        for k, c in _ed47.get(normalize(author_flow.display(b.get("author"))), []):
+            if k and tk and (k == tk or tk.startswith(k + " ") or k.startswith(tk + " ")):
+                return c
+        return card
+    _ref_year47 = next((first_published(x) for x in all_books.values()
+                        if chat_rules.title_key(x.get("title") or "") == chat_rules.title_key(ref.get("title") or "") and first_published(x)), None)
     scored = []
     for bid, card in cards.items():
         b = all_books.get(bid)
@@ -6739,6 +8746,7 @@ def reference_matches(ref, all_books, cards, suitable, profiles_format):
             continue
         if normalize(b["title"]) == normalize(ref["title"]):
             continue
+        card = _card47(b, card)
         moods = [m for m in ref.get("moods") or [] if m in (card.get("moods") or [])]
         themes = []
         for label, words in ref_themes:
@@ -6755,8 +8763,16 @@ def reference_matches(ref, all_books, cards, suitable, profiles_format):
             if moods:
                 parts.append("بأجواء " + "، ".join(MOOD_LABELS_FEM.get(m, m) for m in moods))
             scored.append((score, b, f"قريب من «{ref['title']}»: " + " و".join(parts)))
-    scored.sort(key=lambda x: -x[0])
-    out += [(b, why, "reference") for _, b, why in scored[:4]]
+    _yd47 = lambda b: abs((first_published(b) or 9999) - _ref_year47) if _ref_year47 else 0
+    scored.sort(key=lambda x: (-x[0], _yd47(x[1])))
+    # (one edition of a work: the others are its editions, not more likenesses)
+    _seen47, _sc47 = set(), []
+    for x in scored:
+        _wk47 = (normalize(author_flow.display(x[1].get("author"))), first_published(x[1]) or x[1]["book_id"])
+        if _wk47 not in _seen47:
+            _seen47.add(_wk47)
+            _sc47.append(x)
+    out += [(b, why, "reference") for _, b, why in _sc47[:4]]
     return out
 
 
@@ -6942,6 +8958,116 @@ def starter_picks(pool, cards, researched, language="ar", n=3):
     return picks
 
 
+# QADFIX49 (QAD 2026-11-24 cases 33.1–33.2, grave; back from QADFIX48 33.1): «ايهم افضل للبداية: اولاد حارتنا ولا الثلاثية؟» → Jon Fosse's
+# «ثلاثية», then «اقصد ثلاثية نجيب محفوظ» → «لا أستطيع تأكيد توفّر» while «بين القصرين»، «قصر الشوق»، «السكرية» (series «ثلاثية القاهرة»
+# 1–3) are in stock. A work known by a collective name («الثلاثية»، «ثلاثية القاهرة»، «ثلاثية محفوظ»، «رباعية نابولي»، "the Cairo Trilogy")
+# is read from its parts in our series records: the series of that kind named (its name, or its author's), or — for «الثلاثية» alone — the
+# one series of that kind of the author the same message (or the request) names, by name or by one of his works («اولاد حارتنا»)
+_COLLECTIVE49 = {"ثلاثيه": "ثلاثيه", "trilogy": "ثلاثيه", "رباعيه": "رباعيه", "quartet": "رباعيه", "tetralogy": "رباعيه",
+                 "quadrilogy": "رباعيه", "خماسيه": "خماسيه", "pentalogy": "خماسيه", "سداسيه": "سداسيه", "سباعيه": "سباعيه"}
+_COLLECTIVE_EN49 = {"cairo": "القاهره", "granada": "غرناطه", "alexandria": "الاسكندريه", "naples": "نابولي", "neapolitan": "نابولي",
+                    "new york": "نيويورك", "mist": "الضباب", "danzig": "دانتسيغ", "twins": "التوامين", "banana": "الموز",
+                    "sea of fertility": "بحر الخصب", "ants": "النمل", "reykjavik": "ريكيافيك"}
+_COLL_FILL49 = {"ال", "the", "his", "her", "of", "by", "لـ", "حق", "حقت", "حقة", "تبع", "تبعت", "مال", "الشهيره", "المشهوره", "famous",
+                "كامله", "كلها", "كاملة", "whole", "complete", "entire", "books", "novels", "روايات", "اجزاء", "s"}
+
+
+def _coll_words49(text, al=True):
+    t = " ".join(normalize(re.sub(r"[؟?!.،,:«»()'’\-–—]", " ", str(text or ""))).lower().split())
+    for en, ar in _COLLECTIVE_EN49.items():
+        t = re.sub(r"\b" + en + r"\b", ar, t)
+    return [strip_al(w) if al and len(w) > 4 else w for w in t.split()]
+
+
+def collective_work49(mention, ctx_authors, all_books):
+    """-> (series_name, [its parts in stock, in order]) for a collective name of a work, or None."""
+    ws = _coll_words49(mention)
+    kind = next((_COLLECTIVE49[w] for w in ws if w in _COLLECTIVE49), None)
+    if not kind and set(ws) & {"روايات", "سلسله", "novels", "series", "books"}:
+        # QADFIX50 (QAD 2026-11-25 case 4.1, minor): «روايات نابولي حقت إيلينا فيرانتي، عندكم كلها؟» — «روايات / سلسلة + a place of the
+        # series' name» is that series (our «رباعية نابولي»), whatever its kind word
+        _rest50 = {w for w in ws if w not in _COLL_FILL49 and w not in {"روايات", "سلسله", "novels", "series", "books", "عندكم", "كل"}}
+        _rest50 -= {strip_al(x) for a in (ctx_authors or ()) for x in _coll_words49(a)}
+        if _rest50:
+            _ser50 = {}
+            for b in all_books.values():
+                sn = (b.get("series_name") or "").strip()
+                if sn and is_available(b) and _rest50 <= set(_coll_words49(sn)) and _coll_words49(sn)[:1] and _coll_words49(sn)[0] in set(_COLLECTIVE49.values()):
+                    _ser50.setdefault(sn, []).append(b)
+            if len(_ser50) == 1:
+                sn, bs = next(iter(_ser50.items()))
+                if len(bs) >= 2:
+                    return sn, sorted(bs, key=lambda b: (b.get("series_position") or 99, b["book_id"]))
+        return None
+    if not kind:
+        return None
+    rest = [w for w in ws if w not in _COLLECTIVE49 and w not in _COLL_FILL49]
+    # (the author's name as written, «ال» kept; «لمحفوظ» is «محفوظ»)
+    raw = [w for w in _coll_words49(mention, al=False) if strip_al(w) not in _COLLECTIVE49 and w not in _COLL_FILL49]
+    raw = [w[1:] if w.startswith("ل") and not w.startswith("لل") and len(w) > 4 else w for w in raw]
+    series = {}
+    for b in all_books.values():
+        sn = (b.get("series_name") or "").strip()
+        if sn and is_available(b) and _coll_words49(sn)[:1] == [kind]:
+            series.setdefault(sn, []).append(b)
+    def _parts(sn):
+        ps = sorted(series[sn], key=lambda b: (b.get("series_position") or 99, b["book_id"]))
+        return sn, ps
+    def _by(names):
+        out = [sn for sn, bs in series.items() if any(any(author_matches(n, b.get("author")) for b in bs) for n in names if n)]
+        return out
+    if rest:
+        _r = set(rest)
+        named = [sn for sn in series if _r <= set(_coll_words49(sn)[1:])]
+        if len(named) == 1 and len(series[named[0]]) >= 2:
+            return _parts(named[0])
+        if not named and raw:
+            by = _by([" ".join(raw)])
+            if len(by) == 1 and len(series[by[0]]) >= 2:
+                return _parts(by[0])
+        return None
+    by = _by(list(ctx_authors or ()))
+    if len(by) == 1 and len(series[by[0]]) >= 2:
+        return _parts(by[0])
+    return None
+
+
+# QADFIX49 (case 9.1): «كم كتاب له موجود؟»، "how many of his books do you have?"
+_AUTHOR_COUNT49 = re.compile(r" كم (?:كتاب|كتب|روايه|روايات|عنوان|عناوين|عمل|اعمال|مؤلف|ديوان|نسخه)(?: |$)| (?:عدد|كم عدد) (?:كتبه|كتبها|رواياته|رواياتها|اعماله|اعمالها|عناوينه)"
+                             r"|how many (?:of (?:his|her) )?(?:books|novels|titles|works)| number of (?:his|her) (?:books|novels|titles)")
+# QADFIX49 (case 27.2): "Counting the Arabic copies too", "in any language", «حتى العربي»
+_ANY_LANG49 = re.compile(r"\b(?:arabic (?:copies|ones|editions|versions|books|translations)?\s*(?:too|as well|also|included)|including (?:the )?arabic"
+                         r"|count(?:ing)? (?:the )?arabic|also (?:the )?arabic|even (?:the )?arabic|any language|all languages|both languages"
+                         r"|whatever (?:the )?language|every language|in either language)\b"
+                         r"|(?:^| )(?:حتى|حتي|مع|كمان|وحتى|وحتي) (?:ال)?(?:عربي|العربيه|النسخ العربيه|نسخ عربيه)(?: |$)|(?:^| )(?:باي|بأي|اي|بكل|كل) (?:ال)?لغ(?:ه|ات)(?: |$)")
+
+
+def any_language49(texts):
+    return any(_ANY_LANG49.search(" " + " ".join(normalize(re.sub(r"[؟?!.،,]", " ", t or "")).lower().split()) + " ") for t in texts or ())
+
+
+def carried_avoid_lift49(author_only, author_names, pprefs, user_messages, all_books, cards):
+    """QADFIX49 (case 6.3): -> (the refusals carried from earlier messages that would leave none of the named author's books in stock,
+    [his books that hold them]) or None. Only for a grown-up reader, an author named in a works request, refusals not said again now."""
+    if not author_only or not author_names or pprefs.get("audience") in ("children", "young_adult") or not pprefs.get("avoid"):
+        return None
+    _age49 = chat_rules.reader_person(user_messages)[1]
+    if _age49 is not None and _age49 < 18:
+        return None   # (a child's or a teenager's refusal holds, whatever the audience read now)
+    _now = set(model_understand([user_messages[-1]]).get("avoid_content") or ())
+    carried = {a for a in pprefs["avoid"] if a in SENSITIVE_LABELS and a not in _now}
+    if not carried or _GORE_NOT.search(" ".join(normalize(user_messages[-1]).split())):
+        return None
+    his = [b for b in all_books.values() if is_available(b) and b.get("author") in author_names]
+    if not his or any(age_allowed(cards.get(b["book_id"]), pprefs.get("audience"), pprefs["avoid"], b, pprefs.get("reader_age"))
+                      for b in his):
+        return None
+    holding = [b["book_id"] for b in his if not age_allowed(cards.get(b["book_id"]), pprefs.get("audience"), carried, b, pprefs.get("reader_age"))]
+    if not holding:
+        return None
+    return sorted(carried), holding
+
+
 def _run_chat_once(messages, active=None, language="ar", clear_audience=False, drop_context=None, second_look_note=None,
                    register_msgs=None):
     """Core conversation turn. Raises ValueError for malformed input. run_chat() below may call it a second time."""
@@ -6952,6 +9078,7 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     all_books = {b["book_id"]: dict(b) for b in list_books(only_active=False)}
     conv, shown, streak, last_batch = [], [], 0, []
     last_reply_ids = []   # the books of the assistant's last turn (empty when it showed none)
+    user_prev_ids = []
     for m in messages[-CHAT_MAX_MESSAGES:]:
         if not isinstance(m, dict):
             continue
@@ -6969,6 +9096,8 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                 streak = 0
             else:
                 streak += 1
+        else:
+            user_prev_ids.append(list(last_reply_ids))   # INBOX1115: the books shown right before each visitor message
         conv.append({"role": role, "content": content})
     if not conv or conv[-1]["role"] != "user":
         raise ValueError("last message must be from the visitor")
@@ -7052,6 +9181,18 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         return out
 
     interpret_call = dict(llm.last_call)
+    if (it.get("intent") == "about_book" and it.get("mentioned_titles") and len(user_messages) > 1
+            and _pronoun_title_swap54(user_messages[-1], " ".join(f"«{m}»" for m in it["mentioned_titles"]), user_messages, all_books)):
+        # QADFIX54 (QAD 2026-11-29 case 20.2, medium): «كم سعرها؟» after «الطنطوريه موجوده؟» is about «الطنطورية», not the other book the reply
+        # added («حجر دافئ»): a pronoun points at the book the visitor named himself, last
+        _said54 = []
+        for _u54 in user_messages[:-1]:
+            _tu54 = _titles_in54(_u54, all_books)
+            _said54 += [b["title"] for b in all_books.values() if is_available(b)
+                        and " ".join(normalize(re.sub(r"[«»\"'؟?!.،,:]", " ", b.get("title") or "")).split()) in _tu54]
+        if _said54:
+            it["mentioned_titles"] = [_said54[-1]]
+            it["pronoun_title54"] = _said54[-1]
     # INBOXFIX2 (library inbox 2026-10-29, conversation 8.7): «ظل الريح» alone got «تقصد رواية «ظل الريح» لكارلوس زافون؟ وش
     # الجو اللي ودك فيه؟» although it is in stock in two editions (the model read the bare title as unclear; 1 time in 5 in the
     # replay). A message that is a stocked title is a question about that book, never a question back
@@ -7060,6 +9201,23 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         it["intent"] = "about_book"
         if not it.get("mentioned_titles"):
             it["mentioned_titles"] = [_exact_said[0]["title"]]
+    # QADFIX43 (QAD 2026-11-18 case 4.2, grave): «فيه شي عنه سعره ما يتعدى ٣٠؟» — books about the subject of the message before, not the book
+    # whose title is that subject's words
+    _sp43 = subject_pronoun43(user_messages, it.get("mentioned_titles"))
+    if _sp43 or (len(user_messages) > 1 and subject_pron_said43(user_messages[-1])):
+        if _sp43:
+            it["mentioned_titles"] = [m for m in it.get("mentioned_titles") or [] if m != _sp43]
+            if isinstance(it.get("prefs"), dict):
+                _ur43 = list(it["prefs"].get("unsupported_requests") or [])
+                if not any(" ".join(normalize(u).split()) == " ".join(normalize(_sp43).split()) for u in _ur43):
+                    it["prefs"]["unsupported_requests"] = [_sp43] + _ur43
+        if it.get("intent") in ("about_book", "clarify", "smalltalk") and not it.get("mentioned_titles"):
+            it["intent"] = "recommend"
+        it["subject_pronoun43"] = _sp43 or True
+    # QADFIX43 (QAD 2026-11-18 case 31.1, medium): «أيهم أبدأ فيه: الطنطورية ولا ثلاثية غرناطة؟» compares the two books named
+    if it.get("intent") in ("about_book", "recommend", "clarify") and which_of_titles43(user_messages[-1], it.get("mentioned_titles"), all_books):
+        it["intent"] = "compare"
+        it["which_of43"] = True
     # QADFIX12 #6 (QAD 2026-10-22, case 32): a visitor who writes in English, asks for English or does not read Arabic is
     # answered in English on every path, whatever the page language (the model reads it, in any wording)
     if language != "en" and it.get("reply_language") == "en":
@@ -7092,8 +9250,20 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         # QADFIX16 (case 41.1): a country the visitor refused is never a country wished for
         _avc = {normalize(c) for c in it["avoid_author_countries"]}
         it["author_countries"] = [c for c in it.get("author_countries") or [] if normalize(c) not in _avc]
+    if it.get("author_countries") and any(cuisine_country52(m) for m in user_messages[-3:]) and not any(
+            _WRITER52.search(" " + " ".join(normalize(m).split()) + " ") for m in user_messages[-3:]
+            if not re.search(r"(?:^| )(?:كتاب|كتب)(?: |$)", " ".join(normalize(m).split()))):
+        # QADFIX52 (QAD 2026-11-27 case 9.2, medium): «عندكم كتاب وصفات للطبخ السعودي والأكلات الشعبية؟» → «طلب الزائر كتّابًا من السعودية» and
+        # a book of poems and a reading of Isabel Allende by Saudi authors: the country of a cuisine («الطبخ السعودي»، «الأكل المغربي») is the
+        # food's, not the author's — no author's country unless a writer is spoken of
+        it["cuisine52"] = list(it["author_countries"])
+        it["author_countries"] = []
     if not _model_parent:
-        set_model_reader_age(user_messages, it.get("reader_age"))
+        _ra50 = it.get("reader_age")
+        if _ra50 is not None and not model_age_ok50(user_messages, _ra50):
+            it["model_age_dropped50"] = _ra50
+            it["reader_age"] = _ra50 = None
+        set_model_reader_age(user_messages, _ra50)
     # QADFIX21 (QAD 2026-10-26, case 14.1): «صباح الورد يا منار» — a greeting that opens with a greeting word and says nothing
     # else (no question, no ask) is a greeting, even when its words are also a book's title («صباح الورد» of Mahfouz)
     _gw = [w for w in normalize(user_messages[-1]).split() if w not in {"يا", "منار", "manar"}]
@@ -7126,6 +9296,38 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
             author_request = dict(author_request, mode="works")
             it["author_request"] = author_request
         it["nobel_question33"] = True
+    _nw53 = str((author_request or {}).get("name_as_written") or "").strip()
+    if (_nw53 and re.fullmatch(r"[A-Za-z][A-Za-z'\-]{4,}", _nw53) and not str((author_request or {}).get("full_name") or "").strip()
+            and (author_request or {}).get("mode") not in (None, "", "none")):
+        # QADFIX53 (QAD 2026-11-28 case 25.1, medium): "is there any Murakammi in English?" → "What is the author's full name?" (then «Do you
+        # mean …?») while 1Q84 is in stock: a family name in Latin letters one typing slip from exactly one author of ours is that author
+        try:
+            _c53 = authors.get_connection()
+            try:
+                _aid53 = authors.surname_typo53(authors.key(_nw53), _c53)
+            finally:
+                _c53.close()
+        except Exception:  # noqa: BLE001
+            _aid53 = None
+        _rec53 = authors.lookup(_nw53) if _aid53 else None
+        if _rec53 and _rec53.get("author_id") == _aid53:
+            _full53 = _rec53.get("name_latin") or _rec53["name_ar"]
+            author_request = dict(author_request, name_as_written=_full53, full_name=_full53,
+                                  aliases=list(dict.fromkeys(list(author_request.get("aliases") or []) + [_rec53["name_ar"]])))
+            it["author_request"], it["fuzzy_author53"] = author_request, [_nw53, _full53]
+            if isinstance(it.get("prefs"), dict) and it["prefs"].get("authors"):
+                it["prefs"]["authors"] = [_full53 if a == _nw53 else a for a in it["prefs"]["authors"]]
+    _sa53 = short_author_asked53(user_messages[-1], messages, author_request, all_books)
+    if _sa53:
+        # QADFIX53 (QAD 2026-11-28 case 23.2, medium; the QADFIX50 10.3 / QADFIX51 4.2 family): «عندكم كتب للكاتبه اليف شفق» → two of hers →
+        # «وش أقصر وحدة لها؟» read as a comparison of the two shown («حليب أسود» 260 p) while «كيف نحافظ على سلامة عقولنا» (64 p) is hers in
+        # stock: the shortest (or longest) «لها / له / عنده» is over every book of that author we have, not the two shown
+        author_request = dict(author_request or {}, name_as_written=_sa53, full_name=_sa53, mode="works",
+                              aliases=list((author_request or {}).get("aliases") or []))
+        it["author_request"], it["intent"], it["mentioned_titles"], it["short_author53"] = author_request, "recommend", [], _sa53
+        it["about_shown"] = False   # (not among the books shown: over all of hers)
+        if it.get("order_by") not in ("shortest", "longest"):
+            it["order_by"] = "longest" if chat_rules.longest_asked(user_messages[-1]) else "shortest"
     # CHATFIX30 follow-up (MGR replay 2026-10-30): «هنري ترويا» / «روي ياكوبسن» alone, read by the model as «clarify» with no
     # author request, got «تقصد تبغى كتابًا لهنري ترويا؟ وش النوع…». A message that is only a person's name (chat_rules.
     # looks_like_name) and names no book is a request for that author: the author flow answers it (his books, «تقصد …؟» for a
@@ -7211,6 +9413,74 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     # was taken as the book asked for. A title the visitor refuses in this message is a rejected reference (QADFIX15: never a card),
     # its copies are left out of the request below, and it is no longer a title asked about
     _refused30 = [t for t in it.get("mentioned_titles") or [] if chat_rules.title_refused(t, user_messages[-1])]
+    _after54 = [t for t in it.get("mentioned_titles") or [] if t not in _refused30 and chat_rules.read_after54(t, user_messages[-1])]
+    if _after54:
+        # QADFIX54 (QAD 2026-11-29 case 30.2, minor): «طيب وبعد الغريب وش أقرا؟» → «الغريب» itself as the first card: the book read before the
+        # next one is a likeness (kept in the references), never a card again
+        it["read_after54"] = sorted({b["book_id"] for t in _after54 for b in match_titles([t], all_books, max_rank=1)})
+        it["mentioned_titles"] = [t for t in it["mentioned_titles"] if t not in _after54]
+        if it.get("intent") in ("about_book", "compare", "clarify"):
+            it["intent"] = "recommend"
+        _ref54 = [r for r in it.get("references") or [] if isinstance(r, dict) and r.get("title") in _after54]
+        if not _ref54:
+            it["references"] = list(it.get("references") or []) + [{"title": t, "author": "", "format": None, "moods": [], "themes": [],
+                                                                     "subgenres": [], "known": True, "relation": "similar"} for t in _after54]
+    # QADFIX57 (QAD 2026-12-02 cases 11.1–11.2, grave; 46.1, minor; INBOX1201 open item 2): «قريت موسم الهجرة إلى الشمال وعلقت فيني، أبي شي
+    # يشبهها» → literary interviews, then a novel with an invented link; "Just finished A Thousand Splendid Suns… anything with the same
+    # heart?" → the book read as the first card; «أعجبتني رواية الهدنة… أحب الكتب اللي فيها عمق ومو رائجة» → «تقصد كتبًا أخرى لماريو
+    # بينيديتي؟». A title the visitor says he has read or liked while asking for more (now, or in his message before and the same title
+    # carried) is the likeness of the books wanted — as QADFIX54's «وبعد الغريب» — never a card, never a request for its author's books
+    _prevl57 = next((m for m in reversed(user_messages[-3:-1]) if chat_rules.liked57(m)), None) if len(user_messages) >= 2 else None
+    _k57 = lambda s: " ".join(chat_rules.title_key(normalize(re.sub(r"[«»\"'؟?!.،,:;()]", " ", s or ""))).lower().split())
+    _said57 = lambda t, m: bool(_k57(t)) and (" " + _k57(t) + " " in " " + _k57(m) + " " or any(
+        _k57(b.get("title")) and " " + _k57(b.get("title")) + " " in " " + _k57(m) + " " for b in match_titles([t], all_books, max_rank=1)))
+    _lk57 = []
+    if chat_rules.liked57(user_messages[-1]):
+        _lk57 = [t for t in it.get("mentioned_titles") or [] if t not in _refused30 and t not in _after54]
+    elif _prevl57 and not chat_rules._HAVE57.search(" ".join(normalize(user_messages[-1]).split()).lower()):
+        _lk57 = [t for t in it.get("mentioned_titles") or [] if t not in _refused30 and t not in _after54 and _said57(t, _prevl57)]
+    if _lk57 and it.get("intent") in (None, "recommend", "about_book", "compare", "clarify"):
+        it["liked57"] = sorted({b["book_id"] for t in _lk57 for b in match_titles([t], all_books, max_rank=1)})
+        it["liked57_t"] = list(_lk57)   # (the copies are settled with the books asked, below: «ألف شمس ساطعة» is our A Thousand Splendid Suns)
+        # (the title stays named: kept in facts as the model of the books wanted — its related books the likeness —, never a card)
+        if isinstance(it.get("prefs"), dict) and not it["prefs"].get("genres"):
+            # (a novel liked: novels like it — not literary interviews whose title has a word of the wish)
+            _lg57 = {(b.get("genre") or "").strip() for t in _lk57 for b in match_titles([t], all_books, max_rank=1)}
+            if len(_lg57) == 1 and _lg57 <= {"رواية", "قصص قصيرة"}:
+                it["prefs"]["genres"] = sorted(_lg57)
+        it["intent"] = "recommend"
+    if (isinstance(it.get("prefs"), dict) and any(chat_rules.token_gift57(m) for m in user_messages[-3:])
+            and not any(re.search(r"(?:روايه|روايات|ادب|قصص|قصه) (?:ال)?رمزي|(?:ال)?رمزيه (?:روايه|ادب)|allegor", " ".join(normalize(m).split()).lower())
+                        for m in user_messages[-3:])):
+        # QADFIX57 (QAD 2026-12-02 cases 50.1–50.2, minor): «أبي شي رمزي كهدية، أي كتاب تحت ١٥ ريال» → «نون والقلم… رواية رمزية», then the
+        # subgenre «رمزية» left only «مزرعة الحيوان»: a «token gift» is a small inexpensive present, never the allegory kind
+        _sg57 = [s for s in it["prefs"].get("subgenres") or [] if strip_al(normalize(str(s))) not in ("رمزيه", "رمزي")]
+        if _sg57 != list(it["prefs"].get("subgenres") or []):
+            it["prefs"]["subgenres"] = _sg57
+            it["gift_cheap57"] = True
+        it["prefs"]["unsupported_requests"] = [u for u in it["prefs"].get("unsupported_requests") or []
+                                               if strip_al(" ".join(normalize(str(u)).split())) not in ("رمزي", "رمزيه", "هديه رمزيه", "شي رمزي")]
+        if "gift" not in (it["prefs"].get("use_cases") or []):
+            it["prefs"]["use_cases"] = list(it["prefs"].get("use_cases") or []) + ["gift"]
+    if (len(user_messages) >= 2 and chat_rules.shortest_asked(user_messages[-1]) == "shortest" and chat_rules.longest_asked(user_messages[-2])
+            and len(normalize(user_messages[-1]).split()) <= 5 and it.get("intent") in (None, "recommend", "compare", "about_book", "clarify")
+            and not chat_rules.title_key(" ".join(it.get("mentioned_titles") or []))
+            and re.search(r"صفح|ورق|page", normalize(user_messages[-2]).lower())):
+        # QADFIX57 (case 4.2, the replay: deepseek read «طيب وأقصرها؟» as a comparison of the three just shown): the books shown were the
+        # longest within the bound said before, so the opposite end is over every book that bound allows, not among them
+        it["intent"], it["about_shown"], it["order_by"] = "recommend", False, "shortest"
+        it["shortest_all57"] = True
+    _arq57 = it.get("author_request") if isinstance(it.get("author_request"), dict) else {}
+    if (chat_rules.liked57(user_messages[-1]) and _arq57.get("mode") in ("works", "both")
+            and not any(w and len(w) >= 3 and " " + w + " " in " " + _k57(" ".join(user_messages)) + " "
+                        for n in [_arq57.get("name_as_written"), _arq57.get("full_name")] + list(_arq57.get("aliases") or [])
+                        for w in _k57(n).split())):
+        # (the interpreter turned a liked title into its author's works, a name the visitor never wrote: a likeness of that author instead)
+        it["author_request"] = dict(_arq57, mode="similar")
+        author_request = it["author_request"]
+        if isinstance(it.get("prefs"), dict):
+            it["prefs"]["authors"] = []
+        it["liked_author57"] = _arq57.get("full_name") or _arq57.get("name_as_written")
     if _refused30:
         it["mentioned_titles"] = [t for t in it["mentioned_titles"] if t not in _refused30]
         _rv30 = list(it.get("title_variants") or []) if not it["mentioned_titles"] else []
@@ -7253,18 +9523,218 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         it["mentioned_titles"] = list(dict.fromkeys(list(it.get("mentioned_titles") or []) + [_settl38[0]["title"]]))
         if it.get("intent") in (None, "recommend", "clarify", "smalltalk"):
             it["intent"] = "about_book"
+    if author_unsaid50(list(messages) + [{"role": "user", "content": t} for t in (register_msgs or []) if isinstance(t, str)],
+                       author_request, it, all_books):
+        # QADFIX50 (QAD 2026-11-25 case 10.1, grave): «وش أقصر رواية فازت بالبوكر… حتى لو مترجمة للعربي» came with the author «طه حسين»,
+        # whom the visitor never named, and the prize candidates were emptied by him: an author request is the visitor's only when his
+        # name (a spelling, alias, a word of it, or a near typing) is in the visitor's words or in our replies / the books shown, or a
+        # work of his is named
+        it["author_unsaid50"] = author_request.get("name_as_written") or author_request.get("full_name")
+        _un50 = {normalize(str(n)) for n in _author_names42(author_request) if n}
+        author_request = dict(author_request, mode="none", name_as_written="", full_name="", aliases=[])
+        it["author_request"] = author_request
+        if isinstance(it.get("prefs"), dict):
+            it["prefs"]["authors"] = [a for a in it["prefs"].get("authors") or [] if normalize(str(a)) not in _un50]
+    _an46 = (authors_named46(user_messages[-1], it, author_request, all_books, language)
+             if not (_settl38 or _about_books or avoid_authors30 or _greeting_only) else None)
+    if _an46:
+        author_request = _an46
+        it["author_request"] = author_request
+        it["authors_named46"] = author_request.get("name_as_written")
+        if isinstance(it.get("prefs"), dict) and author_request.get("mode") in ("works", "both"):
+            it["prefs"]["authors"] = [n for n in author_flow._JOINERS.split(author_request["name_as_written"]) if n.strip()]
+        if it.get("intent") in (None, "clarify", "smalltalk", "off_topic"):
+            it["intent"] = "recommend"
+    _fl47 = female_lead_wish47(user_messages)
+    if _fl47:
+        # INBOX1121: a female lead wished for (in this message or kept from an earlier one) is read from the summaries, never a subject
+        # searched in titles («بطولة» → «بطل النساء»)
+        it["female_lead47"] = _fl47
+        if isinstance(it.get("prefs"), dict):
+            it["prefs"]["unsupported_requests"] = [
+                u for u in it["prefs"].get("unsupported_requests") or []
+                if not _FEMALE_TOPIC47.search(" " + " ".join(normalize(str(u)).lower().split()) + " ")
+                and not _FEMALE_WISH47.search(" " + " ".join(normalize(str(u)).lower().split()) + " ")]
+    if author_request.get("mode") in (None, "", "none"):
+        # QADFIX47 (QAD 2026-11-22 case 46.1, medium): «عندكم اغنية الجليد والنار؟ من وين ابدأ؟» → «مو متوفرة», then parts 1 and 5 only: the
+        # series' Arabic published name (chat_rules.SERIES_ALIASES47) is our series «A Song of Ice and Fire» — all its parts, in order
+        for _m47 in list(it.get("mentioned_titles") or []):
+            _sa47 = chat_rules.series_alias47(_m47)
+            if _sa47 and not match_titles([_m47], all_books, max_rank=1) and chat_rules.series_books(_sa47, all_books):
+                it["whole_series"] = list(dict.fromkeys(list(it.get("whole_series") or []) + [_sa47]))
+                it["mentioned_titles"] = [m for m in it["mentioned_titles"] if m != _m47]
+                it["series_alias47"] = _sa47
+                if it.get("intent") in (None, "recommend", "clarify", "smalltalk"):
+                    it["intent"] = "about_book"
+    for _m48 in list(it.get("mentioned_titles") or []):
+        # QADFIX48 (QAD 2026-11-23 case 33.1, medium): «الغريب ولا المسخ؟» → Lavant's «المسخ الصغير» instead of Kafka's «التحول» (684): a
+        # well-known work asked by another of its Arabic titles (chat_rules.WORK_ALIASES48) is the stocked work; when no stocked title
+        # is the one written, that one is replaced (never a longer title that only begins with it), else the other title comes beside it
+        for _t48, _au48 in chat_rules.work_alias48(_m48):
+            _tk48 = chat_rules.title_key(_t48)
+            _has48 = [b for b in all_books.values() if is_available(b) and chat_rules.title_key(b.get("title") or "") == _tk48
+                      and normalize(_au48) in normalize(b.get("author") or "")]
+            if not _has48:
+                continue
+            _exact48 = any(is_available(b) and chat_rules.title_key(b.get("title") or "") == chat_rules.title_key(_m48)
+                           for b in all_books.values())
+            if _exact48:
+                it["title_variants"] = list(dict.fromkeys(list(it.get("title_variants") or []) + [_t48]))
+            else:
+                it["mentioned_titles"] = [(_t48 if m == _m48 else m) for m in it["mentioned_titles"]]
+                it["title_variants"] = [v for v in (it.get("title_variants") or []) if chat_rules.title_key(v) != chat_rules.title_key(_m48)]
+            it["alt_title48"] = list(dict.fromkeys(list(it.get("alt_title48") or []) + [f"{_m48} = {_t48}"]))
+            break
+    _coll49_msg = re.findall(r"(?:^| )((?:ال)?(?:ثلاثيه|رباعيه|خماسيه)(?: [^ ]+){0,3}|(?:the )?(?:\S+ )?(?:trilogy|quartet|tetralogy))(?= |$)",
+                             " ".join(normalize(re.sub(r"[؟?!.،,:«»()]", " ", user_messages[-1])).lower().split()))
+    for _m49 in list(dict.fromkeys(list(it.get("mentioned_titles") or []) + (_coll49_msg if not it.get("mentioned_titles") else []))):
+        # QADFIX49 (cases 33.1–33.2): a work known by a collective name is read from its parts (collective_work49)
+        _k49 = chat_rules.title_key(normalize(_m49))
+        if not any(w in _COLLECTIVE49 for w in _coll_words49(_m49)) and not (
+                set(_coll_words49(_m49)) & {"روايات", "سلسله", "novels", "series"} and len(_k49.split()) >= 2):   # QADFIX50 (4.1)
+            continue
+        if len(_k49.split()) > 1 and any(is_available(b) and chat_rules.title_key(normalize(b.get("title") or "")) in (_k49, strip_al(_k49))
+                                         for b in all_books.values()):
+            continue   # a stocked title is the name written («ثلاثية غرناطة»، «ثلاثية نيويورك»); «الثلاثية» alone is no title here
+        _ctx49 = [b.get("author") for m in (it.get("mentioned_titles") or []) if m != _m49
+                  for b in all_books.values() if chat_rules.title_key(normalize(b.get("title") or "")) == chat_rules.title_key(normalize(m))]
+        _ctx49 += list((it.get("prefs") or {}).get("authors") or []) + [author_request.get(k) for k in ("name_as_written", "full_name")]
+        _cw49 = None
+        for _cand49 in [x for x in _coll49_msg if x != normalize(_m49)] + [_m49]:
+            _cw49 = collective_work49(_cand49, [a for a in _ctx49 if a], all_books)
+            if _cw49:
+                break
+        if not _cw49:
+            if (not [a for a in _ctx49 if a] and [w for w in _coll_words49(_m49) if w not in _COLL_FILL49] == ["ثلاثيه"]
+                    and _coll49_msg and all([w for w in _coll_words49(x) if w not in _COLL_FILL49] == ["ثلاثيه"] for x in _coll49_msg)
+                    and any(is_available(b) and (b.get("series_name") or "").strip() == "ثلاثية القاهرة" for b in all_books.values())):
+                # DECIDE1203 (Ibrahim 2026-12-03 on QADFIX49 (a): «ب»): «الثلاثية» alone, no author in the request → ask which trilogy,
+                # naming «ثلاثية القاهرة» first (never Fosse's «ثلاثية» by its title alone)
+                it["clarify_trilogy58"] = True
+                it["mentioned_titles"] = [m for m in (it.get("mentioned_titles") or []) if m != _m49]
+            continue
+        _sn49, _parts49 = _cw49
+        _pt49 = [b["title"] for b in _parts49]
+        it["mentioned_titles"] = list(dict.fromkeys([x for m in (it.get("mentioned_titles") or [_m49])
+                                                     for x in (_pt49 if m == _m49 else [m])] + ([] if it.get("mentioned_titles") else _pt49)))
+        it["title_variants"] = [v for v in (it.get("title_variants") or []) if chat_rules.title_key(normalize(v)) != _k49]
+        it["collective49"] = {"said": _m49, "series": _sn49, "ids": [b["book_id"] for b in _parts49]}
+        if it.get("intent") in (None, "recommend", "clarify", "smalltalk"):
+            it["intent"] = "about_book"
+        break
+    _sa42 = shown_author42(author_request, last_reply_ids, all_books)
+    if _sa42:
+        # QADFIX42 (QAD 2026-11-17 case 18.2, medium): «أيهم أقصر؟» after two books of «دستيوفسكي» were shown → «تقصد «فيودور دوستويفسكي»؟»:
+        # the author carried from the first message is the one whose books the last answer showed — no spelling question again
+        author_request = dict(author_request, name_as_written=_sa42, full_name=_sa42)
+        it["author_request"] = author_request
+        it["shown_author42"] = _sa42
+    _sr45 = series_named45(user_messages[-1], all_books) if author_request.get("mode") in ("works", "both") else None
+    if _sr45:
+        # QADFIX45 (QAD 2026-11-20 case 9.1, grave): «كل أجزاء مقبرة الكتب المنسية لزافون موجودة عندكم؟» → «ما عندنا كتاب بعنوان «مقبرة الكتب
+        # المنسية». تقصد كارلوس زافون ولا كارلوس ثافون؟» while its four parts are in stock under series_name: a series of ours named in the
+        # message with its author says who the author is — the catalog author of its books whose name the visitor wrote (one person)
+        _sw45 = [n for n in _author_names42(author_request) if isinstance(n, str) and n.strip()]
+        _sa45 = sorted({a for a in _sr45[1] if any(author_matches(n, a) or author_matches(a, n) for n in _sw45)})
+        _cn45 = author_flow._canonical_names()
+        if len({_cn45(author_flow.display(a)) for a in _sa45}) == 1 and len(_sa45) > 1:
+            _sa45 = [_cn45(author_flow.display(_sa45[0]))]   # one person under two catalog spellings (his records say so)
+        if len(_sa45) == 1:
+            author_request = dict(author_request, name_as_written=_sa45[0], full_name=_sa45[0], aliases=[])
+            it["author_request"] = author_request
+            it["series_author45"] = (_sr45[0], _sa45[0])
+    if author_request.get("mode") not in (None, "", "none") and (author_request.get("name_as_written") or author_request.get("full_name")):
+        # QADFIX56 (QAD 2026-12-01 case 12.1, grave): an author is asked for only by a name the visitor's own words carry — a part of the
+        # interpreter's name made only of his describing words («غريب وهادئ» → «أسامة غريب»، «إيمان هادي») is a mood, not a person
+        _nm56 = author_request.get("name_as_written") or author_request.get("full_name")
+        _keep56, _drop56 = author_flow.adjective_names56(_nm56, " ".join(user_messages))
+        if _drop56:
+            it["adjective_names56"] = _drop56
+            if _keep56:
+                author_request = dict(author_request, name_as_written=" أو ".join(_keep56),
+                                      full_name=(author_request.get("full_name") if author_request.get("full_name")
+                                                 and not author_flow.adjective_names56(author_request["full_name"], " ".join(user_messages))[1]
+                                                 else ""),
+                                      aliases=[a for a in (author_request.get("aliases") or []) if isinstance(a, str)
+                                               and not author_flow.adjective_names56(a, " ".join(user_messages))[1]])
+            else:
+                author_request = dict(author_request, mode="none", name_as_written="", full_name="", aliases=[])
+                if isinstance(it.get("prefs"), dict):
+                    it["prefs"]["authors"] = [a for a in (it["prefs"].get("authors") or []) if a not in _drop56]
+            it["author_request"] = author_request
     author_reply, author_names, author_only = author_flow.resolve(
         author_request, conv, all_books.values(), language == "en")
+    if it.get("series_author45") and author_reply and re.search(r"تقصد|Do you mean|Which one", author_reply):
+        # (the series names him: no «which one do you mean?» between his spelling and another catalog spelling)
+        author_reply, author_names, author_only = None, set(author_names or ()) | {it["series_author45"][1]}, True
+    # QADFIX47 (QAD 2026-11-22 cases 1.2–1.3, grave): the gate about to ask again for an author carried from an earlier message
+    if author_reply and len(user_messages) >= 2 and not _an46:
+        _ca47 = carried_author47(user_messages, author_request, language, all_books)
+        if _ca47:
+            _c47 = dict(_ca47)
+            _r47 = author_flow.resolve(_c47, conv, all_books.values(), language == "en")
+            if not _r47[0]:
+                author_request = _c47
+                it["author_request"] = author_request
+                it["carried_author47"] = _ca47.get("name_as_written")
+                author_reply, author_names, author_only = _r47
+                if isinstance(it.get("prefs"), dict) and author_request.get("mode") in ("works", "both"):
+                    it["prefs"]["authors"] = [n for n in author_flow._JOINERS.split(_ca47["name_as_written"]) if n.strip()]
+    if ((author_reply or (author_only and len(last_batch) >= 2)) and len(user_messages) >= 2 and not _an46 and not it.get("short_author53")
+            and shown_followup47(user_messages[-1], it.get("mentioned_titles"), last_batch, all_books)):
+        try:
+            _named47 = author_flow.persons_named46(user_messages[-1], authors, strict=True,
+                                                   title_count=lambda w: _title_word_count_of(w, all_books))
+        except Exception:  # noqa: BLE001
+            _named47 = []
+        if not _named47:
+            # a question about the books just shown: answered from them, never «what is the author's full name?», and never cut to one
+            # author of them (replay: «شارلوت برونتي» carried with Emily's name among its aliases → «Wuthering Heights isn't in our
+            # catalogue», the asked and shown book of the other sister left out by the author filter)
+            author_request = dict(author_request, mode="none")
+            it["author_request"] = author_request
+            author_reply, author_names, author_only = None, None, False
+            it["shown_followup47"] = True
+            if isinstance(it.get("prefs"), dict):
+                it["prefs"]["authors"] = []
+            it["about_shown"] = True
+            if not it.get("mentioned_titles"):
+                # (the books asked about are the ones just shown: they come first, compared or answered about)
+                it["mentioned_titles"] = [all_books[i]["title"] for i in last_batch[:4] if i in all_books]
+            if it.get("intent") in (None, "recommend", "clarify", "smalltalk", "off_topic", "author"):
+                it["intent"] = "compare" if len(last_batch) >= 2 else "about_book"
     def author_answer(reply):
         return {"reply": reply, "books": [], "suggestions": [], "understanding": "ai",
                 "provider": active[0], "model": active[1],
                 "_debug": {"mode": "ai", "author_request": it.get("author_request"), "author_gate": True}}
     if author_reply:
+        # QADFIX43 (QAD 2026-11-18 case 21.1, minor): «أدور رواية «ظلال القمر الأزرق» لأحمد السديري» → «تقصد جوهرة السديري ولا هند السديري؟»
+        # with no word on the book: a title asked that no record of ours has is said first ("we have no book titled …")
+        _tq43 = list(dict.fromkeys(list(it.get("mentioned_titles") or []) + re.findall(r"«([^»]{2,80})»", user_messages[-1])))
+        _k43 = lambda s: " " + " ".join(chat_rules.title_key(normalize(re.sub(r"[؟?!.،,:«»()\-–—]", " ", s or ""))).lower().split()) + " "
+        _tq43 = [t for t in _tq43 if len(_k43(t).split()) >= 2
+                 and not any(_k43(t) in _k43(b.get("title")) for b in all_books.values())
+                 # QADFIX45 (case 9.1): a series of ours is no title we lack («مقبرة الكتب المنسية» is the series_name of four books)
+                 and not any(_k43(t) in _k43(b.get("series_name")) for b in all_books.values() if b.get("series_name"))]
+        # (only before a «which one do you mean?» question: a reply that names his books may hold the work under another title)
+        _ask43 = bool(re.search(r"تقصد|Do you mean|did you mean", author_reply))
+        if any(len(_k43(v).split()) >= 2 and any(_k43(v) in _k43(b.get("title")) for b in all_books.values())
+               for v in it.get("title_variants") or []):
+            _tq43 = []   # (replay: «لعبة العروش» is our «A Game of Thrones» — the work is here under its other title)
+        if _tq43 and _ask43 and not author_reply.startswith(("ما عندنا كتاب بعنوان", "We have no book titled")):
+            author_reply = ((f"We have no book titled «{_tq43[0]}». " if language == "en" else f"ما عندنا كتاب بعنوان «{_tq43[0]}». ")
+                            + author_reply)
         return author_answer(author_reply)
     # a well-known author we hold no book of («عندكم شي لنزار قباني؟», Ibrahim 2026-10-12): say he is known and
     # that we have none of his books now, offer the closest books by his recorded style, and log the request
     # for the library (أسئلة بلا جواب) instead of «تقصد صباح قباني؟»
     absent_author = known_absent_author(author_request, all_books) if author_only and author_request.get("mode") == "works" else None
+    if not absent_author and not author_only and author_request.get("mode") == "both":
+        # QADFIX50 (QAD 2026-11-25 case 41.1, minor): «أبغى شعر نبطي، شي لبدر بن عبدالمحسن أو أي شاعر سعودي كبير» → two diwans «يشارك كتابات
+        # بدر…», his absence said only on the next message: a named author with none of his books in stock is said so first
+        _ab50 = known_absent_author(author_request, all_books)
+        if _ab50:
+            it["absent_both50"] = _ab50["name_ar"]
     if absent_author:
         author_only, author_names = False, None
         author_request = dict(author_request, mode="similar", full_name=absent_author["name_ar"])
@@ -7279,6 +9749,34 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         # author's books are the answer (QADFIX4, QAD 2026-10-16 case 21.1)
         it["intent"] = "recommend"
     prefs, pprefs, exclusions, unsupported = prefs_from_ai(it["prefs"], normalize(user_text))
+    _st56 = chat_rules.angle56(user_messages[-1]) if not author_only else None
+    if _st56:
+        # QADFIX56 (QAD 2026-12-01 case 6.1, grave; the QADFIX55 6.2 family): «كتاب يدافع عن الرأسمالية، يكتبه واحد مؤمن فيها مو ناقد لها» →
+        # two critiques. The stance taken on an idea (for / against) is an order among the books on it (below), in the first message as in a
+        # follow-up: the stance words leave the subject («الدفاع عن الرأسمالية» → «الرأسمالية»), and a kind the interpreter added that the
+        # visitor never named («فكر») is no filter — a thesis novel («أطلس متململًا») is a book for the idea too
+        _idea56 = lambda s: [w for w in normalize(s or "").split()
+                             if strip_al(w) in topics.IDEAS56 or (w[:1] in "وبل" and strip_al(w[1:]) in topics.IDEAS56)]
+        if _idea56(user_messages[-1]) or any(_idea56(u) for u in unsupported) or any(_idea56(m) for m in user_messages[:-1]):
+            it["angle56"] = _st56
+            _un56 = [chat_rules.strip_angle56(u) for u in unsupported]
+            if _un56 != list(unsupported):
+                it["angle_subject56"] = [u for u in unsupported if chat_rules.strip_angle56(u) != u]
+            unsupported = list(dict.fromkeys(u for u in _un56 if u))
+            _said56 = " ".join(user_messages[-2:])
+            _kinds56 = {g for g in (prefs.get("genres") or ()) if chat_rules.kind_said56(g, _said56)}
+            if prefs.get("genres") and _kinds56 != set(prefs["genres"]):
+                it["angle_kinds56"] = sorted(set(prefs["genres"]) - _kinds56)
+                prefs["genres"] = _kinds56
+    if story_style44(user_messages[-1]) and not author_only:
+        # QADFIX44 (QAD 2026-11-19 cases 35.2 and 41.2, medium): «شي أخف من كذا، بأسلوب قصصي؟» after behavioural economics → «قصصي / المجموعة
+        # القصصية الكاملة» (the title's word) with the subject dropped; «شي أخف، سرد قصصي مو دراسات» for a father who loves Islamic history
+        # → Durant, not Zaydan's «روايات تاريخ الإسلام»: a story-like way of telling is how the book is written, never a subject or a title
+        # word; on a non-fiction subject it opens the novels on that same subject beside the narrative books (they come first, guidance)
+        unsupported = [u for u in unsupported if not story_style44(u)]
+        if prefs.get("genres") and not set(prefs["genres"]) & _Q7_FICTION:
+            prefs["genres"] = set(prefs["genres"]) | {"رواية"}
+        it["story_style44"] = True
     # CHATFIX31 (1d), HOMEFOLD's live check 2026-10-30: "a light Arabic novel, under 200 pages" got «الرقة» (Foenkinos, translated)
     # — the model read «Arabic» as the copy's language. In English, an «Arabic novel / book / literature / author» is a work
     # first written in Arabic; only «in Arabic», "Arabic edition / version / translation / copy" is about the copy
@@ -7457,7 +9955,25 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         # child or a teenager holds in the next messages too
         pprefs["avoid"] = set(pprefs.get("avoid") or ()) | {"violence", "horror"}
         it["blood_out33"] = True
-    if _NONFIC26.search(" " + _lastq + " "):
+    _qalta49 = re.compile(r"(?:^| )(?:وال|ال|و|ب|بال)?(?:قلطه|قلطا|قلطات|محاوره|محاورات)(?: |$)")
+    if (not author_only and any(_qalta49.search(" " + " ".join(normalize(str(s)).split()) + " ") for s in
+                                list(prefs.get("subgenres") or []) + list(unsupported or []))
+            and ("شعر" in (prefs.get("genres") or ()) or re.search(r"شعر|قصيد|ديوان|قلط", normalize(user_messages[-1])))):
+        # QADFIX49 (QAD 2026-11-24 case 12.2, minor): «اقصد شعر القلطة والمحاورة» → general anthologies «ما أقدر أؤكد» while «مخطوطة العسافي
+        # (ديوان شعر - نبطي)» is in stock: the poetry duel is Nabati poetry; no record names the duel, so the Nabati diwans are searched
+        prefs["subgenres"] = [s for s in prefs.get("subgenres") or [] if not _qalta49.search(" " + " ".join(normalize(str(s)).split()) + " ")]
+        unsupported = [u for u in unsupported if not _qalta49.search(" " + " ".join(normalize(str(u)).split()) + " ")] + ["نبطي"]
+        prefs["genres"] = set(prefs.get("genres") or ()) | {"شعر"}
+        it["qalta49"] = True
+    _lift49 = carried_avoid_lift49(author_only, author_names, pprefs, user_messages, all_books, cards)
+    if _lift49:
+        # QADFIX49 (QAD 2026-11-24 case 6.3, grave): «عندكم لستيفن كينغ نفسه؟» after «رعب نفسي مو دموي» → «ما أقدر أؤكد وش المتوفر» with
+        # «البريق» and «كاري» in stock: the content refused in an earlier message (violence) emptied the author named now. A named author's
+        # books are never emptied by a refusal carried from before: they are shown, and the reply says each holds it (a grown-up reader
+        # only; a child's or a teenager's refusals hold, QADFIX33)
+        pprefs["avoid"] = set(pprefs["avoid"]) - set(_lift49[0])
+        it["avoid_lifted49"] = _lift49
+    if _NONFIC26.search(" " + _lastq + " ") and not novels_kind_refused50(_lastq):
         # QADFIX26 (QAD 2026-11-03 cases 33.1–33.2): «كفاية خيال، أبي كتاب من الواقع ينفعني» / «مو روايات أصلًا، أبي كتاب واقعي» —
         # not novels at all: «خيال» there is fiction (not fantasy only), «واقعي / من الواقع» is non-fiction (not «الواقعية
         # السحرية», not the title word «الواقع»)
@@ -7476,7 +9992,8 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         prefs["genres"] = set(_prev.get("genres") or ())
         prefs["subgenres"] = list(_prev.get("subgenres") or [])
     if (not prefs["genres"] and last_batch and _ANOTHER_ONE.search(" " + _lastq + " ")
-            and not chat_rules.excluded_genres(user_messages)):
+            and not chat_rules.excluded_genres(user_messages)
+            and not it.get("subject_pronoun43")):   # QADFIX43 (case 4.2): «كتاب ثاني عنه» is another book on the subject, of any kind
         # QADFIX5 #16 (QAD 2026-10-17, case 44.2): «شي ثاني بنفس الطول بس عربي» after a novel is another novel,
         # not an essay or a comic: the one kind of the books just shown stays the kind asked for
         _kinds = {all_books[i].get("genre") for i in last_batch if i in all_books} - {None}
@@ -7500,6 +10017,13 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     # the prize (newest_award33, below), not a span of recent years; a span is read only from «حديثًا / مؤخرًا / جديدة / السنوات الأخيرة /
     # recently», and «كلها / كل الفائزة» lifts one carried from the message before
     _list_all33 = bool(prefs.get("awards")) and chat_rules.list_all_asked33(user_messages[-1])
+    if _list_all33 and (chat_rules.shortest_asked(user_messages[-1]) or chat_rules.longest_asked(user_messages[-1])
+                        or chat_rules.dearest_asked(user_messages[-1]) or chat_rules.price_wish([user_messages[-1]])[0]):
+        # QADFIX51 (case 4.3): «من كل الفايزين … أي واحد أقصر؟» asks one book of them all (the order), not the whole list
+        _list_all33 = False
+    if (prefs.get("awards") and all_winners51(user_messages[-1])
+            and (chat_rules.shortest_asked(user_messages[-1]) or chat_rules.longest_asked(user_messages[-1]) or it.get("order_by"))):
+        it["wants_new_options"] = False   # QADFIX51 (case 4.3): «مو بس هذولي» — the books shown are among «all of them», not left out
     _kept38 = bool(prefs.get("awards")) and (prize_order_kept38(user_messages, chat_rules.newest_asked33)
                                              or prize_order_kept38(user_messages, chat_rules.oldest_asked35))
     if _kept38:
@@ -7534,6 +10058,11 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     if prefs.get("awards") and not prefs.get("award_year") and wants_recent(user_messages[-2:]) and _span33:
         prefs["award_min_year"] = time.localtime().tm_year - RECENT_YEARS
     unsupported = [u for u in unsupported if not only_recency(u)]
+    if any(chat_rules.new_generation54(u) for u in unsupported) or any(chat_rules.new_generation54(t) for t in user_messages[-2:]):
+        # QADFIX54 (QAD 2026-11-29 case 49.1, grave): «رواية لكاتبة سعودية من الجيل الجديد» — the new generation is how recent the writing is
+        # (the newest books first, below), never a subject that empties the candidates
+        unsupported = [u for u in unsupported if not chat_rules.new_generation54(u)]
+        it["new_gen54"] = True
     # QADFIX33 #2 (QAD 2026-11-10 case 25.1, grave): «تحب الجرايم الغامضة وتحليل الأدلة» — «تحليل الأدلة» is the crime story itself: never
     # a subject of its own («تحليل» found «الجين الأناني: تحليل كتاب…»); with no crime or mystery kind read, it is «جريمة» (a subject the
     # search reads as crime / mystery / «لغز», topics.py)
@@ -7605,6 +10134,14 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     if not (_lo or _hi) and _carry_from:
         _lo, _hi = years_said(_carry_from)
         _ysrc = _carry_from
+    if not (_lo or _hi) and not prefs.get("awards") and len(user_messages) > 1:
+        # QADFIX49 (QAD 2026-11-24 case 39.2, medium): «ابي كلاسيكيات القرن الثامن عشر» → «ابي رواية مو مسرحية، واقصر»: the era kept by the
+        # interpreter among the wishes («القرن الثامن عشر») is the era of the request, as it was in the message that said it
+        for _u49 in (it.get("prefs") or {}).get("unsupported_requests") or []:
+            if isinstance(_u49, str) and era_said(_u49) and any(era_said(m) for m in user_messages[:-1]):
+                _lo, _hi = era_said(_u49)
+                _ysrc = _u49
+                break
     if not (_lo or _hi) and len(user_messages) > 1 and _narrow_followup(user_messages[-1]):
         # QADFIX7 #3 (QAD 2026-10-19, case 43.2): «اللي مؤلفها سعودي منها» after «روايات طلعت في ٢٠٢٥» keeps 2025
         _lo, _hi = years_said(user_messages[-2])
@@ -7631,7 +10168,15 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     if (_lo or _hi) and era_said(_ysrc) and not prefs.get("awards"):
         # QADFIX25 (case 49.1): an era is the years the work was written, never the year of our edition
         it["first_publication"] = True
+    if (_lo or _hi) and _ysrc and decade_said(_ysrc) and (_lo, _hi) == decade_said(_ysrc) and decade_gaps51(_ysrc):
+        it["pub_gaps51"] = decade_gaps51(_ysrc)   # QADFIX51 (case 33.1): «الخمسينات أو السبعينات», not the sixties
     _new_wish = new_release_wished(user_messages)
+    if _new_wish == "carried":
+        # INBOX1115: a request that names a book to be like or an author ends the «جديدة» said before it
+        _new_wish = new_release_wished(user_messages, anchored=new_request_anchor(
+            user_messages, user_prev_ids, all_books, author_request, it.get("references")))
+        if _new_wish is None:
+            it["new_wish_ended1115"] = True
     if (_lo or _hi) and (prefs.get("awards") or re.search(r"فاز|فائز|فايز|جائز|جايز|جوائز|prize|award|won", normalize(_ysrc))):
         prefs["awards"] = prefs.get("awards") or ["any"]
         if prefs.get("award_year") in (_lo, _hi, (_lo or 0) - 1, (_hi or 0) + 1):
@@ -7648,6 +10193,79 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         # «وش وصلكم جديد هالشهر؟» → «أبي رواية منها»: the new novels, not «وش آخر رواية عجبتك؟» (QAD 2026-10-13, case 6.2)
         it["intent"] = "recommend"
     unsupported = [u for u in unsupported if not _PLATFORM.search(normalize(u))]
+    _vt50 = [u for u in unsupported if verb_topic50(u, user_messages)]
+    if _vt50 and (len(_vt50) < len(unsupported) or prefs.get("subgenres")):
+        # QADFIX50 (QAD 2026-11-25 cases 32.1–32.2, grave): «قصة خيال علمي فيها روبوتات تحس وتحب» → two love novels, then «قاموس المشاعر
+        # الغامضة»: «تحب / تحس» describe the robots — no subject «الحب / المشاعر» of their own; the kind said and the noun subject stay
+        it["verb_topics50"] = _vt50
+        unsupported = [u for u in unsupported if u not in _vt50]
+        if isinstance(it.get("prefs"), dict):
+            it["prefs"]["unsupported_requests"] = [u for u in it["prefs"].get("unsupported_requests") or [] if u not in _vt50]
+    _ai51 = [u for u in unsupported if topics.ai_said51(u)]
+    if _ai51 or (topics.ai_said51(user_messages[-1]) and not unsupported):
+        # QADFIX51 (QAD 2026-11-26 case 5.1, grave; the QADFIX50 32 family): «رواية عن ذكاء اصطناعي يعيش مع عائلة ويتعلم يحبهم» → two
+        # family novels: the artificial mind is the subject; «ذكاء» alone beside it is the same word cut; «العائلة» / «يحبهم» describe its life
+        _ctx51 = [u for u in unsupported if u not in _ai51 and ai_context51(u, user_messages)]
+        _cut51 = [u for u in unsupported if u not in _ai51 and set(strip_al(w) for w in normalize(u).split()) <= {"ذكاء", "اصطناعي", "ai"}]
+        if _ai51 and (_ctx51 or _cut51):
+            it["ai_context51"] = _ctx51 + _cut51
+            unsupported = [u for u in unsupported if u not in _ctx51 and u not in _cut51]
+            if isinstance(it.get("prefs"), dict):
+                it["prefs"]["unsupported_requests"] = [u for u in it["prefs"].get("unsupported_requests") or []
+                                                       if u not in _ctx51 and u not in _cut51]
+        # (a story about it is science fiction, even with no «خيال علمي» said: the kind its books are recorded with comes first)
+        _story51 = (set(prefs.get("genres") or ()) & {"رواية", "قصص قصيرة", "قصص مصورة", "يافعين"}
+                    or re.search(r"(?:^| )(?:روايه|روايات|قصه|قصص|novel|novels|story|stories|fiction)(?: |$)", " " + normalize(user_messages[-1]) + " "))
+        if _story51 and not prefs.get("subgenres") and not prefs.get("soft_subgenres") and not prefs.get("subgenres_exclude"):
+            prefs["soft_subgenres"] = ["خيال علمي"]
+            it["ai_kind51"] = True
+    _story52 = (set(prefs.get("genres") or ()) & {"رواية", "قصص قصيرة", "قصص مصورة", "يافعين"} or prefs.get("subgenres")
+                or re.search(r"(?:^| )(?:روايه|روايات|قصه|قصص|تاريخيه|novel|novels|story|stories|fiction|historical)(?: |$)",
+                             " " + normalize(" ".join(user_messages[-3:])).lower() + " "))
+    _era52 = [u for u in unsupported if _story52 and era_rel52(u)]
+    if _era52:
+        # QADFIX52 (QAD 2026-11-27 cases 35.3–35.4, grave): «تدور في زمن قديم»، «فترة تاريخية أقرب» — when the story happens, said relatively,
+        # is an era wish (the guidance below), never a subject that empties the candidates; a story set in another time is historical
+        it["era52"] = {u: era_rel52(u) for u in _era52}
+        unsupported = [u for u in unsupported if u not in _era52]
+        if isinstance(it.get("prefs"), dict):
+            it["prefs"]["unsupported_requests"] = [u for u in it["prefs"].get("unsupported_requests") or [] if u not in _era52]
+        if not prefs.get("subgenres") and not prefs.get("soft_subgenres"):
+            prefs["soft_subgenres"] = ["رواية تاريخية"]
+    _fa52 = [u for u in unsupported if _FILM_AWARD52.search(" " + " ".join(normalize(u).split()).lower() + " ")]
+    if _fa52 or (prefs.get("adaptation") and _FILM_AWARD52.search(" " + " ".join(normalize(user_messages[-1]).split()).lower() + " ")):
+        # QADFIX52 (QAD 2026-11-27 case 30.1, medium): «رواية أصلها إنجليزي وصار منها فيلم أخذ أوسكار» → «باوسكار» searched as a subject, «ما
+        # أقدر أؤكد» + Frankenstein / White Noise while Life of Pi is in stock: the Oscars are a film's prize — not recorded here (only the
+        # adaptation and its year). Never a subject; the guidance says it is not recorded and the best-known adapted books come first
+        it["film_award52"] = True
+        unsupported = [u for u in unsupported if u not in _fa52]
+        if isinstance(it.get("prefs"), dict):
+            it["prefs"]["unsupported_requests"] = [u for u in it["prefs"].get("unsupported_requests") or [] if u not in _fa52]
+        if prefs.get("awards") and set(prefs["awards"]) <= {"any", "oscar", "oscars", "academy award", "academy awards"}:
+            prefs["awards"] = []
+        if not prefs.get("adaptation"):
+            prefs["adaptation"] = "film"
+    _fk53 = [u for u in unsupported if fantasy_element53(u)]
+    if _fk53 and (any(re.search(r"فانتازيا|فنتازيا|سحر|fantasy", normalize(str(s)).lower()) for s in prefs.get("subgenres") or ())
+                  # (the replay's fresh «رواية فيها تنانين وممالك»: dragons and magic name the kind by themselves)
+                  or any(re.search(r"(?:^| )[وب]?(?:ال)?(?:تنين|تنانين|سحر|ساحر|سحره|ساحرات|dragons?|magic|wizards?)(?: |$)", " " + normalize(u).lower() + " ")
+                         for u in _fk53)
+                  or re.search(r"(?:^| )[وب]?(?:ال)?(?:فانتازيا|فنتازيا|سحر|خيال)(?: |$)|fantasy", " ".join(normalize(user_messages[-1]).split()).lower())):
+        # QADFIX53 (QAD 2026-11-28 case 7.2, medium): «بالعربي احسن، ويكون فيه سحر وممالك وتنانين» for a boy of 13 → «ما لقيت عن الممالك» while
+        # «سارق غبار النجوم»، «اسم الريح»، «نداء الملك» are in stock: kingdoms, dragons, wizards are what a fantasy is made of — with fantasy
+        # asked they are the kind itself (its books first), never subjects that the records must name
+        it["kind_words53"] = list(_fk53)
+        unsupported = [u for u in unsupported if u not in _fk53]
+        if isinstance(it.get("prefs"), dict):
+            it["prefs"]["unsupported_requests"] = [u for u in it["prefs"].get("unsupported_requests") or [] if u not in _fk53]
+        if not any(re.search(r"فانتازيا|فنتازيا", normalize(str(s))) for s in prefs.get("subgenres") or ()):
+            prefs["subgenres"] = set(prefs.get("subgenres") or ()) | {"فانتازيا"} if isinstance(prefs.get("subgenres"), set) else list(prefs.get("subgenres") or []) + ["فانتازيا"]
+    _sg51 = [u for u in unsupported if stargazing51(u, user_messages)]
+    if _sg51:
+        # QADFIX51 (QAD 2026-11-26 case 31.1, medium): «صديقي يحب التخييم ويطالع النجوم، ابي له هدية» → «جواب النجوم» (Jack London) and
+        # «نحو النجوم» (Faulkner's stories) for the title word: watching the stars is astronomy, the subject of the books on the universe
+        it["stargazing51"] = _sg51
+        unsupported = [u for u in unsupported if u not in _sg51] + ["الفلك"]
     # QADFIX27 #8 (QAD 2026-11-04 case 40.1): «نسخة فرنسية» is the language of a copy asked for, never a subject searched by its words
     unsupported = [u for u in unsupported if not re.search(r"نسخه|نسخ|طبعه|edition|copy|version", normalize(user_messages[-1])) or not re.fullmatch(
         r"(?:(?:ال)?(?:نسخه|طبعه|ترجمه|النسخه|الطبعه) )?(?:بال|ال|ب)?(?:فرنسي|فرنسيه|الماني|المانيه|اسباني|اسبانيه|تركي|تركيه|روسي|روسيه"
@@ -7663,11 +10281,36 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     if _PLATFORM.search(normalize(user_messages[-1])) and not prefs.get("adaptation"):
         prefs["adaptation"] = "screen"
     _res = award_results_said(user_messages[-1]) if prefs.get("awards") else None
+    if prefs.get("awards"):
+        # QADFIX42 (QAD 2026-11-17 case 12.1, grave): the interpreter wrote the not-won wish as a subject («الترشح للبوكر العربية دون
+        # الفوز»): it is the prize result asked (the lists only), never a subject searched by its words
+        _nw42 = [u for u in unsupported if not_won40(u) and _PRIZE_WISH42.search(" " + " ".join(normalize(u).split()) + " ")]
+        if _nw42:
+            unsupported = [u for u in unsupported if u not in _nw42]
+            if not not_won40(user_messages[-1]):
+                _res = award_results_said(user_messages[-1] + " " + _nw42[0])
+            it["not_won42"] = _nw42
+    _rest43 = bool(prefs.get("awards") and len(user_messages) > 1
+                   and _MORE43.search(" ".join(normalize(re.sub(r"[؟?!.،,]", " ", user_messages[-1])).split()).lower()))
+    if _rest43:
+        it["rest43"] = True
+    if _rest43 and not _res:
+        # QADFIX43 (case 2.2): «اذكري الباقي» keeps the prize result said just before (the lists only: never the winner then)
+        for _m43 in reversed(user_messages[-4:-1]):
+            _r43 = award_results_said(_m43)
+            if _r43:
+                _res = _r43
+                it["award_results_carried43"] = _r43
+                break
     if _res == ["winner"] and set(prefs["awards"]) <= {"any"}:
         _res = None   # «كتاب فاز بجائزة»: the book's or its author's prize, as before
     if _res:
         prefs["award_results"] = _res
-    if prefs.get("awards") and _WHO_WON.search(normalize(user_messages[-1])):
+    # (QADFIX49, case 27.2: "which winner is the shortest?" is an order among the winners of the kind asked, not «who won, whatever its kind»)
+    _ord49 = (chat_rules.shortest_asked(user_messages[-1]) or chat_rules.longest_asked(user_messages[-1])
+              or chat_rules.dearest_asked(user_messages[-1])
+              or re.search(r"(?:^| )(?:ارخص|الارخص|cheapest)(?: |$)", " ".join(normalize(user_messages[-1]).lower().split())))
+    if prefs.get("awards") and _WHO_WON.search(normalize(user_messages[-1])) and not _ord49:
         # «ميدالية نجيب محفوظ» → «ومين فاز فيها سنة ٢٠٢٢؟»: the winner, whatever its kind; «روايات» said before
         # kept the 2022 winner (a memoir) out (QAD 2026-10-13, case 35.2)
         if not model_understand([user_messages[-1]])["genres"]:
@@ -7710,10 +10353,15 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         if en:
             reply = f"How old is your {'daughter' if f else 'son'}? Then I can pick what suits {'her' if f else 'him'}."
             chips = ["4 years old", "7 years old", "10 years old", "14 years old", "Over 18"]
+            if _TEEN52.search(" " + " ".join(normalize(" ".join(user_messages[-2:])).split()).lower() + " "):
+                chips = ["12 years old", "13 years old", "14 years old", "16 years old", "17 years old"]   # QADFIX52 (case 39.1)
         else:
             reply = f"{AGE_ASK_AR} {'بنتك' if f else 'ولدك'}؟ عشان أختار اللي {'يناسبها' if f else 'يناسبه'}."
             pre = "عمرها" if f else "عمره"
             chips = [f"{pre} ٤ سنوات", f"{pre} ٧ سنوات", f"{pre} ١٠ سنوات", f"{pre} ١٤ سنة", "فوق ١٨ سنة"]
+            if _TEEN52.search(" " + " ".join(normalize(" ".join(user_messages[-2:])).split()) + " "):
+                # QADFIX52 (QAD 2026-11-27 case 39.1, minor): «ابي رواية لبنتي المراهقة» → «عمرها ٤ / ٧ / ١٠ سنوات»: a teenager's ages
+                chips = [f"{pre} ١٢ سنة", f"{pre} ١٣ سنة", f"{pre} ١٤ سنة", f"{pre} ١٦ سنة", f"{pre} ١٧ سنة"]
         return {"reply": reply, "books": [], "suggestions": chips,
                 "understanding": "ai", "provider": active[0], "model": active[1],
                 "audience": pprefs.get("audience"), "audience_age": None, "audience_gender": kid,
@@ -7786,7 +10434,9 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     if (shared and not asked_before and _age26 is not None and _age26 <= 17 and not clear_audience and last_reply_ids
             and len(_lm44.split()) <= 7 and earlier_aud in ("children", "young_adult")
             # («كتب تاريخ؟» after a child is still asked: Ibrahim 2026-10-08 — only «شي … / something …», a refinement)
-            and re.match(r" (?:(?:طيب|طب|زين|اوكي|ok|okay|حلو|تمام|then|maybe|hmm) )?(?:(?:ابي|ابغي|ابغا|بس|او|ولا) )?(?:شي|شيء|اشياء"
+            # (QADFIX49, replay of QAD 2026-11-24 case 5 family: «ولدي في سنته العاشرة …» → «طيب وشي عن الفضاء؟» got «تبي كتب علوم للطفل ولا
+            # للكبار؟»: «وشي / وأبي شي» with the joined «و» is the same refinement)
+            and re.match(r" (?:(?:طيب|طب|زين|اوكي|ok|okay|حلو|تمام|then|maybe|hmm) )?(?:و?(?:ابي|ابغي|ابغا|بس|او|ولا) )?و?(?:شي|شيء|اشياء"
                          r"|something|anything) ", _lm44)
             and not re.search(r" (?:انا|لي|لنفسي|نفسي|me|myself|for me|for adults|للكبار|adult) ", _lm44) and not said_for_adult(user_messages)):
         asked_before = True
@@ -7796,12 +10446,33 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
             it["prefs"]["audience"] = pprefs["audience"]
         if pprefs.get("reader_age") is None:
             pprefs["reader_age"] = _age26
+    # QADFIX45 (QAD 2026-11-20 case 40.2, medium; the QADFIX31 44 family): «ولد أختي عمره ١٣ ومدمن روبوتات وفضاء» → two books for him →
+    # «لا، خلها كتب تاريخ بداله» was answered «تبي كتب تاريخ للطفل ولا للكبار؟» (and «له هو، عمره ١٣ زي ما قلت» next). A kind asked
+    # «instead» («بداله / بدالها / بدل / عوضًا عنها / خلها …», "instead") right after books for that child replaces the kind of the same
+    # request: still for him («كتب تاريخ؟» alone is still asked, Ibrahim 2026-10-08)
+    if (shared and not asked_before and _age26 is not None and _age26 <= 17 and not clear_audience and last_reply_ids
+            and len(_lm44.split()) <= 9 and earlier_aud in ("children", "young_adult")
+            and re.search(r" (?:بداله|بدالها|بدالهم|بداله|بدلها|بدله|بدلهم|بدال|بدل|عوضا|عوض|بدلا|instead|rather) ", _lm44)
+            and not re.search(r" (?:انا|لي|لنفسي|نفسي|me|myself|for me|for adults|للكبار|adult) ", _lm44) and not said_for_adult(user_messages)):
+        asked_before = True
+        it["audience_carried45"] = _age26
+        if pprefs.get("audience") not in ("children", "young_adult"):
+            pprefs["audience"] = "children" if _age26 <= 12 else "young_adult"
+            it["prefs"]["audience"] = pprefs["audience"]
+        if pprefs.get("reader_age") is None:
+            pprefs["reader_age"] = _age26
     # QADFIX26 #1 (QAD 2026-11-03 case 17, 2026-10-25 case 3.2): a young reader and a clean book asked for — strict (clean_young_ok)
     if not clear_audience and clean_young_wish(pprefs, user_messages):
         it["clean_young"] = True
-    if (earlier_aud and shared and not clear_audience and not child_said(user_messages[-1])
+    _same52 = earlier_aud in ("children", "young_adult") and bool(_SAME_AGE52.search(" " + " ".join(normalize(user_messages[-1]).split()).lower() + " "))
+    if _same52 and earlier_aud and shared:
+        it["same_age52"] = earlier_aud
+    if (earlier_aud and shared and not clear_audience and not child_said(user_messages[-1]) and not _same52
             and not said_for_adult(user_messages) and not author_only and not author_names
-            and not it["mentioned_titles"] and it["intent"] in ("recommend", "clarify") and not asked_before):
+            and not it["mentioned_titles"] and it["intent"] in ("recommend", "clarify") and not asked_before
+            # QADFIX47 (QAD 2026-11-22 case 4.1, minor): «المتوسط حقهم دواوين شعر؟ وش المتوفر منها» → «تبي كتب شعر للطفل ولا للكبار؟»: a
+            # question about a publisher's books is answered about that publisher first, not with the reader's age
+            and not (len(user_messages) == 1 and find_publisher([], user_messages[-1], all_books))):
         en = language == "en"
         return {"reply": (f"Are you looking for these books for the child or for adults?" if en
                           else f"تبي كتب {shared[0]} {AUDIENCE_ASK_AR}؟"),
@@ -7814,7 +10485,11 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     # mention is not searched again after «أبغى شي ثاني» (library trial, 2026-10-08)
     def _said_in(texts):
         return (set().union(*[topics.stems(w) for w in normalize(" ".join(texts)).split()] or [set()])
-                | set().union(*[topics.ww_tokens(normalize(t)) for t in texts] or [set()]))   # QADFIX38 #4: «الحرب العالمية» as one word
+                | set().union(*[topics.ww_tokens(normalize(t)) for t in texts] or [set()])   # QADFIX38 #4: «الحرب العالمية» as one word
+                # QADFIX52 (QAD 2026-11-27 case 4.1, grave): «انسان آلي» said, the second look's «روبوت» is his own word — an artificial
+                # mind is one word in what the visitor said too (QADFIX40 dropped «الروبوتات» as the rewrite's, and Klara with it)
+                | set().union(*[topics.ai_tokens51(" ".join(normalize(re.sub(r"[؟?!.،,«»()\-]", " ", t or "")).split()), visitor=True)
+                                for t in texts] or [set()]))
     _recent, _older = _said_in(user_messages[-2:]), _said_in(user_messages[:-2])
     # QADFIX26 (QAD 2026-11-03 case 6.3, grave; QADFIX7/8/10 class): «روايات تدور في الأندلس» → «شي ثاني» → «أقصر منها» — the
     # subject of the last message that said one carries on while only follow-ups («شي ثاني»، «أقصر») came after it; it is
@@ -7828,6 +10503,18 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
             return False
         return bool(words) and all(f & _older for f in words) and not any(f & _recent for f in words)
     unsupported = [u for u in unsupported if not _stale(u)]
+    if register_msgs:
+        # QADFIX40 (QAD 2026-11-15 case 42.2, medium): «طيب عطني كتاب عن الإسعافات الأولية» — the second look rewrote it «… الإسعافات
+        # الأولية والتعامل مع الطوارئ», «الطوارئ» became a second subject and «حالة الاستثناء» (Agamben: the state of emergency) and «كيف يبرر
+        # التعذيب؟» were offered. A subject none of whose words the visitor wrote (in any message) is the rewrite's, not his: it goes when
+        # one of his own subjects is left
+        _own40 = _said_in(register_msgs)
+        def _new40(u):
+            words = topics.content_words(u)
+            return bool(words) and not any(f & _own40 for f in words)
+        if any(_new40(u) for u in unsupported) and any(not _new40(u) for u in unsupported):
+            it["second_look_added40"] = [u for u in unsupported if _new40(u)]
+            unsupported = [u for u in unsupported if not _new40(u)]
     # QADFIX26 (QAD 2026-11-02 cases 22.2–22.3): «ولدي تسع سنين وما يحب إلا الكورة» → «طيب شي علمي يناسبه» — a new kind of book
     # asked for after a hobby the child loves: the hobby is not the subject of the science books («ما لقيت كتابًا علميًا عن الكورة»
     # with a health booklet); only a subject the visitor stated as a liking («يحب / تحب / مهووس») and does not say again is dropped
@@ -7909,11 +10596,21 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     _q24_award_now = bool(re.search(r"جائز|جوائز|بوكر|نوبل|غونكور|كتارا|فاز|فائز|حائز|\bprize|\baward|\bwon\b|\bwinn", _q24_last))
     _q24_screen_now = bool(re.search(r"فلم|فيلم|افلام|مسلسل|انمي|انيمي|كرتون|كارتون|رسوم متحرك|\bfilm|\bmovie|\bseries|\banime|\bcartoon|\btv\b",
                                      _q24_last))
+    # QADFIX45 (QAD 2026-11-20 case 5.1, grave): «ادب من جيل النهضة العربية، شي من اواخر القرن التاسع عشر ومطلع العشرين» → Chekhov and
+    # Conan Doyle, translated, while the interpreter read original_languages ar: when no book of the years kept the rest, the wishes were
+    # opened to those the keyword reader finds in the last message, and it reads no language there. A language wish read in the visitor's
+    # only message (or the Arabic Nahda said in the last one) is this message's own wish and is never opened
+    _lang_now45 = len(user_messages) == 1 or bool(nahda_said44(user_messages[-1]))
     def _open_prefs(p):
-        out = dict(p, genres=set(p["genres"]) & (set(latest["genres"]) | _story_now), subgenres=[], soft_subgenres=[],
+        # QADFIX49 (QAD 2026-11-24 case 6.1, grave): «ابغى رعب نفسي مو دموي، شي يلعب بالعقل» → the subject «التلاعب بالعقل» was searched
+        # over the whole stock without the kind, and two psychology books came: a kind of story said in this very message (horror,
+        # thriller, science fiction …) stays when the subject is searched again; with no book of that kind on it, the kind's books stay
+        _kn49 = kind_families37(latest.get("subgenres") or []) & _STORY_KINDS49
+        _keep49 = [s for s in (p.get("subgenres") or []) if _kn49 and kind_families37([s]) & _kn49]
+        out = dict(p, genres=set(p["genres"]) & (set(latest["genres"]) | _story_now), subgenres=_keep49, soft_subgenres=[],
                    length=p["length"] if latest["length"] else None,
-                   original_languages=p["original_languages"] if latest["original_languages"] else set(),
-                   translated=p.get("translated") if latest["translated"] else None)
+                   original_languages=p["original_languages"] if (latest["original_languages"] or _lang_now45) else set(),
+                   translated=p.get("translated") if (latest["translated"] or _lang_now45) else None)
         if not _q24_award_now:
             out.update(awards=[], award_year=None, award_min_year=None, award_max_year=None)
         if not _q24_screen_now:
@@ -7985,6 +10682,14 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         # «هل في كتاب لرضوى عاشور» after «قصص أطفال»: the author's books, without the earlier
         # genre, length or language unless this message asks for them (library trial, 2026-10-08)
         prefs, pprefs, exclusions = _open_prefs(prefs), _open_pprefs(pprefs), _open_excl
+        _sw42 = series_word42(user_messages[-1], _author_names42(author_request))
+        if _sw42 and not prefs.get("genres"):
+            # QADFIX42 (case 49.1): «سلسلة جورج حقت ستيفن هوكينغ» — the series named is the author's children's books: their shelf is
+            # the request (a request naming no genre gets no children's book otherwise)
+            _sg42 = {(b.get("genre") or "").strip() for b in all_books.values()
+                     if is_available(b) and b.get("author") in (author_names or ()) and series_hit42(b, _sw42)} - {""}
+            if _sg42:
+                prefs["genres"] = _sg42
     pool = [b for b in all_books.values() if is_available(b)]
     author_book_ids = set()
     if author_only:
@@ -8041,6 +10746,9 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     _order_now = bool(chat_rules.shortest_asked(user_messages[-1])) or it.get("order_by") in ("shortest", "cheapest", "oldest", "newest")
     _lu_last = model_understand([user_messages[-1]]) if _order_now else {}
     _new_kind = bool(_lu_last.get("translated") or _lu_last.get("original_languages"))
+    # QADFIX49 (QAD 2026-11-24 case 39.2, medium): «ابي رواية مو مسرحية، واقصر» after «كنديد» (a novel, 174 pages) and «كلافيجو» (a play) →
+    # «الأقصر آلام فرتر» (239): a form asked or refused now with the order narrows the same request — the book shown that fits it stays
+    _new_kind = _new_kind or bool(_order_now and (_lu_last.get("genres") or chat_rules.excluded_genres([user_messages[-1]])))
     if it["wants_new_options"] and not (_order_now and len(user_messages) > 1 and _new_kind):
         # QADFIX7 #2 (QAD 2026-10-19, case 39.2): «أقصر» after a book with no page count keeps it — it may be the only one on the subject
         _keep_np = bool(chat_rules.shortest_asked(user_messages[-1])) and not _ANOTHER_ONE.search(" " + normalize(user_messages[-1]) + " ")
@@ -8049,8 +10757,16 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         # came instead: a plain «shorter» keeps the books shown before the last answer (the reply says they were shown)
         _keep_old28 = (_keep_np and chat_rules.shortest_asked(user_messages[-1]) == "shorter"
                        and set(last_batch or ()) and len(user_messages) > 2)
-        pool = [b for b in pool if b["book_id"] not in shown or (_keep_np and not b.get("page_count") and not book_sets.is_set(b))
+        # QADFIX42 (QAD 2026-11-17 case 32.2, grave): «بس أبي شي سعره أقل من ٥٠» after «عمر بن عبد العزيز: خامس الخلفاء» (34.06) — a new price
+        # limit narrows the same request: a book just shown that fits it stays (QADFIX14 م2 then puts it first), unless «another» is said
+        _keep_pr42 = (len(user_messages) > 1 and bool(chat_rules.price_wish([user_messages[-1]])[0])
+                      and chat_rules.price_wish([user_messages[-1]])[0] != chat_rules.price_wish(user_messages[:-1])[0]
+                      and not _ANOTHER_ONE.search(" " + normalize(user_messages[-1]) + " "))
+        pool = [b for b in pool if b["book_id"] not in shown or (_keep_pr42 and b["book_id"] in set(last_batch))
+                or (_keep_np and not b.get("page_count") and not book_sets.is_set(b))
                 or (_keep_old28 and b["book_id"] not in set(last_batch))]
+        if _keep_pr42:
+            it["price_kept42"] = [i for i in last_batch if i in {b["book_id"] for b in pool}]
     child_theme = None
     _shared_now = [g for g in prefs["genres"] if g in CHILD_THEMES]
     if pprefs.get("audience") in ("children", "young_adult") and _shared_now and not author_only:
@@ -8070,6 +10786,13 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
             _ra25 = audience_age(user_messages)
             if pprefs["audience"] == "young_adult" and (_ra25 is None or _ra25 >= 13):
                 themed = themed + [b for b in pool if b not in themed and (b.get("genre") or "").strip() == child_theme]
+                if child_theme in _NOT_ON_YA40:
+                    # QADFIX40 (QAD 2026-11-15 case 19.2, medium): «وأخته ١٧ تحب الشعر» → two prose books of the young readers' shelf whose
+                    # summaries name poetry («يمزج القصص بالشعر»), no diwan: for a teenager poetry is the form itself — the poetry
+                    # shelf's books come first, the young readers' books that only mention it after them
+                    _form40 = {b["book_id"] for b in themed if (b.get("genre") or "").strip() == child_theme}
+                    if _form40:
+                        it["poetry_shelf40"] = sorted(_form40)
             pool = themed
             prefs = dict(prefs, genres=set(prefs["genres"]) - {child_theme})
     pool_before = pool
@@ -8090,6 +10813,17 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
             it["award_branch27"] = _branch27
         else:
             it["award_branch27_none"] = _branch27
+    if (author_only and prefs.get("length") == "short" and pool and "length" not in drops
+            and re.search(r"(?:^| )[و]?(?:ال)?(?:قصير|قصيره|قصار|short|shorter)(?: |$)", " ".join(normalize(re.sub(r"[؟?!.،,]", " ", user_messages[-1])).lower().split()))):
+        # QADFIX51 (QAD 2026-11-26 cases 19.2–19.3, medium; the mirror of QADFIX48 long_author48): «ابي رواية لها (إيزابيل الليندي) مو سيرة،
+        # وتكون قصيرة» → «ما لقيت الآن كتابًا ثانيًا» then «الحب والظلال» 398 as her shortest while «الريح تعرف اسمي» (318) is in stock: of one
+        # author's books, «a short one» is her shortest of the kind asked, first — with its page count, even when none is short by our measure
+        _g51 = set(prefs.get("genres") or ())
+        _ap51 = [b for b in pool if b.get("page_count") and (not _g51 or (b.get("genre") or "").strip() in _g51)]
+        if _ap51 and not any(b["page_count"] <= SHORT_PAGES for b in _ap51):
+            prefs = dict(prefs, length=None)
+            it["order_by"] = "shortest"
+            it["short_author51"] = min(b["page_count"] for b in _ap51)
     pool, labels, prefs, relaxed_subgenres = constrain_relaxing(pool, prefs, pprefs, exclusions, cards)
     if not pool and prefs.get("award_min_year") and not prefs.get("award_years_said"):
         # nothing that recent in stock: the newest prizes we do have, ranked by year
@@ -8121,6 +10855,18 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         _pub_before = find_publisher([], _t, all_books)
         if _pub_before:
             break
+    if not _pub_before and len(conv) >= 2 and conv[-2]["role"] == "assistant" and last_reply_ids:
+        # QADFIX48 (case 12.2): «وش عند التنوير من روايات؟» named the house in words the reader alone cannot tell from a subject
+        # (the interpreter read it); our own last answer said «من إصدارات التنوير …» with its books on the table — so the house
+        # is the subject being talked about: «شي ثاني من التنوير بس لكاتب عربي» keeps it, with the new wish
+        _prev48 = conv[-2]["content"].split("\n(الكتب التي عرضتُها")[0]
+        _pb48 = find_publisher([], _prev48, all_books)
+        # ... and only when the visitor's own earlier words named it (a house our answer mentions in passing is no wish)
+        _vis48 = {strip_al(w) for _t in user_messages[:-1] for w in normalize(re.sub(r"[؟?!.,،]", " ", _t)).split()}
+        if (_pb48 and {strip_al(w) for w in _pb48[0].split()} <= _vis48
+                and any(publisher_key(all_books[i].get("publisher")) == _pb48[0] for i in last_reply_ids if i in all_books)):
+            _pub_before = _pb48
+            it["publisher_reply48"] = _pb48[1]
     _pub_carried, found_pub = False, None
     if not (author_only or genre_as_topic or "publisher" in drops):
         found_pub = find_publisher(unsupported, _last_msg, all_books, context=bool(_pub_before))
@@ -8154,7 +10900,10 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         prefs["authors"] = [a for a in prefs.get("authors") or [] if publisher_key(a) != key]
         _pubish = _PUB_WORDS | _PUB_TRIGGERS | _PUB_LOOSE | {normalize(w) for w in "كتب كتاب اصدار".split()}
         unsupported = [u for u in unsupported if publisher_key(u) != key
-                       and not ({strip_al(w) for w in normalize(u).split() if w not in _pubish} <= _kw)]
+                       and not ({strip_al(w) for w in normalize(u).split() if w not in _pubish} <= _kw)
+                       # QADFIX45 (case 25.2): «إصدارات دار الآداب اللبنانية» — the publisher's country with its name is no subject
+                       and not ({strip_al(w) for w in normalize(u).split() if w not in _pubish and not wished_country(w)} <= _kw
+                                and pub_country45(u if len(normalize(u).split()) > 1 else "", all_books))]
         # only a subject the latest message names can push an earlier publisher aside («أبغى قراءة خفيفة» does not)
         _subj = [p for p in topics.searchable(unsupported, topics.index(all_books))
                  if any(f & _said_in([_last_msg]) for f in topics.content_words(p))] if _pub_carried else []
@@ -8190,12 +10939,18 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     # the author's country («كاتب سعودي»): latest message first, else the one before it
     country, country_missing = None, False
     country_has_books, country_near = [], []
+    _from_there1118, _ref_other1118 = None, []
     if not author_only and not genre_as_topic and "country" not in drops:
-        country = wished_country(user_messages[-1]) or (
-            wished_country(user_messages[-2]) if len(user_messages) > 1 and (len(user_messages[-1].split()) <= 4
-                                                                       or _narrow_followup(user_messages[-1])) else None)
+        # QADFIX45 (case 25.2): «دار الآداب اللبنانية» — the country right after the publisher's name is the publisher's, not the authors'
+        _wc45 = lambda t: None if pub_country45(t, all_books) else wished_country(t)
+        country = _wc45(user_messages[-1]) or (
+            _wc45(user_messages[-2]) if len(user_messages) > 1 and (len(user_messages[-1].split()) <= 4
+                                                              or _narrow_followup(user_messages[-1])) else None)
     if (country and country[0] in _ARAB_NATIONS and "ar" in (it["prefs"].get("original_languages") or [])
-            and not it.get("author_countries")):
+            and not it.get("author_countries")
+            # QADFIX54 (case 49.1): only when an Arab author in general is said beside the country («لكاتب عربي أو سعودي»); «رواية لكاتبة
+            # سعودية» read with an Arabic original keeps the Saudi authors
+            and re.search(r"(?:^| )[لو]?(?:ال)?(?:عربي|عربيه|عرب|العرب|عربيات|arab|arabic)(?: |$)", " ".join(normalize(" ".join(user_messages[-2:])).split()).lower())):
         # QADFIX17 (QAD 2026-10-24, case 41.3): «لكاتب عربي أو سعودي» — the model read any Arab author (original Arabic, no
         # one country): the Saudi adjective in the message does not narrow it to Saudi authors
         country = None
@@ -8205,12 +10960,13 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         country = ("model", list(it["author_countries"]))
         if set(prefs.get("original_languages") or ()) <= {"es", "pt"}:
             prefs["original_languages"] = set()
-    _ed_said = wanted_edition(user_messages[-1], language) or (
+    _ed_said = wanted_edition(user_messages[-1], language) or copy_lang_followup41(user_messages[-1]) or (
         wanted_edition(user_messages[-2], language) if len(user_messages) > 1 and len(user_messages[-1].split()) <= 6 else None)
     if country and _ed_said == "en" and re.search(r"انجليز|انقليز|english", normalize(country[0])):
         country = None   # «أي كتاب إنجليزي يناسب عمره» is the copy's language, not a British author (QAD 2026-10-15, case 12.2)
     if country:
-        adj, names = country
+        # QADFIX53 (replay of case 31.3): the interpreter wrote «إريتريا», Haji Jaber's record says «إرتريا» — a country's spellings are one
+        adj, names = country[0], country_spellings53(country[1])
         origins = book_origins()
         keys = [normalize(n) for n in names]
         def _from_there(b, _keys=tuple(keys), _o=origins):
@@ -8222,9 +10978,21 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
             p2, l2, o_prefs, _ = constrain_relaxing(c_pool, o_prefs, o_pprefs, _open_excl, cards)
             if p2:
                 prefs, pprefs, exclusions = o_prefs, o_pprefs, _open_excl
+        _aw53 = [k for k in (prefs.get("awards") or ()) if k != "any"]
+        if p2 and _aw53:
+            # QADFIX53 (QAD 2026-11-28 cases 31.1–31.2, grave): «رواية فائزة بكتارا لكاتب سوداني أو إريتري» → two of Tag Elsir's novels that did
+            # not win (his Katara was for «٣٦٦», not in stock) while «رغوة سوداء» (Eritrea, Katara 2019) and «حصار الغزالة واو» (Sudan, Katara
+            # 2026) are: a prize and the authors' country together are both on the BOOK — the books by authors from there that won or were
+            # listed for the prize themselves come alone when there are any; an author's prize for another work only when none is
+            _own53 = [b for b in p2 if any(r.get("award_key") in _aw53 for r in honors.load()["book"].get(b["book_id"], []))]
+            if _own53:
+                p2 = _own53
+                it["award_country53"] = [b["book_id"] for b in _own53]
+                hard.append(lambda b, _k=tuple(_aw53): any(r.get("award_key") in _k for r in honors.load()["book"].get(b["book_id"], [])))
         if p2:
             pool, labels = p2, l2
             hard.append(_from_there)
+            _from_there1118 = _from_there   # DECIDE1118 (QADFIX40 (b)): the likeness books by others come after the country's
         else:
             country_missing = True
             # QADFIX18 (inbox 2026-10-24, «روايات حاصلة على جوائز» after «كتّاب كويتيين»): books by authors from there are in
@@ -8304,7 +11072,7 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     # the language of the copy («بالإنجليزي»)
     edition, edition_missing = None, False
     if "edition" not in drops and not author_only:
-        edition = wanted_edition(user_messages[-1], language) or (
+        edition = wanted_edition(user_messages[-1], language) or copy_lang_followup41(user_messages[-1]) or (
             wanted_edition(user_messages[-2], language) if len(user_messages) > 1 and len(user_messages[-1].split()) <= 4 else None)
     elif "edition" not in drops and author_only:
         # «تشارلز دكنز وش عندكم له؟» → «ابي بالانجليزي»: the author's books in English (Great Expectations),
@@ -8315,7 +11083,14 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
             and author_flow.is_yes(user_messages[-1])):
         # «ايه» to «ويوجد بعد نسخ إنجليزية من كتبه، تبغى تلقي نظرة عليها؟»: his English copies (QAD 2026-10-15, case 19.2)
         edition = "en"
-    if "edition" not in drops and not edition and it.get("copy_language") and not author_only:
+    _lift52 = lang_lifted52(user_messages[-1])
+    if _lift52:
+        it["lang_lifted52"] = _lift52
+        if edition == _lift52 and lang_allowed52(user_messages[-1]) == _lift52:
+            # QADFIX52b (case 5.2): «وعادي لو بالانجليزي» allows the English copies (wanted_edition names them, QAD5 م1) — it narrows nothing:
+            # the copies of either language stay candidates
+            edition = None
+    if "edition" not in drops and not edition and it.get("copy_language") and not author_only and it.get("copy_language") != _lift52:
         # QADFIX14 م7 (QAD 2026-10-23, case 45.3): «Something much simpler, short and modern» after "an Arabic novel" — the copy
         # language the visitor asked for stays (read by the model), and is not replaced by «prefer English» for an English writer
         edition = it["copy_language"]
@@ -8342,6 +11117,22 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                 e_pool = []
             if e_pool:
                 prefs, pprefs, exclusions, labels = prefs2, _open_pprefs(pprefs), _open_excl, _l
+        _pp45 = (author_request.get("people") or {}) if author_only else {}
+        _ex45 = set()
+        if e_pool and len(_pp45) >= 2:
+            # QADFIX45 (QAD 2026-11-20 case 2.1, medium; the QADFIX44 1.1 family): "I want Zweig or Orwell, preferably in English." → Orwell
+            # in English, then "I don't have a Zweig title to suggest" while 21 Zweig copies in Arabic are in stock: with several authors
+            # asked and a copy language, an author none of whose copies is in that language keeps his copies in the other language, and the
+            # reply says so plainly (never «no title by him»)
+            _no45 = []
+            for _p45, _s45 in _pp45.items():
+                _mine45 = [b for b in pool if (b.get("author") or "").strip() in set(_s45)]
+                if _mine45 and not any((b.get("author") or "").strip() in set(_s45) for b in e_pool):
+                    _no45.append(_p45)
+                    _ex45 |= {b["book_id"] for b in _mine45}
+            if _no45:
+                e_pool = e_pool + [b for b in pool if b["book_id"] in _ex45]
+                it["edition_people45"] = (edition, _no45)
         # QADFIX24 (replay of QAD 2026-10-30 case 7.1): «تقرا انجليزي أكثر من عربي» is a preference, not a limit — with no copy in
         # that language on the subject asked for («القطط») and one in the other language («حكايات القط الشقي»), the subject wins
         # and the reply says no copy in that language is about it (before: «ما لقينا كتابًا عن القطط»)
@@ -8356,7 +11147,7 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                 e_pool = []
         if e_pool:
             pool = e_pool
-            hard.append(lambda b, _e=edition: ((b.get("language") or "ar").strip() or "ar") == _e)
+            hard.append(lambda b, _e=edition, _x=frozenset(_ex45): ((b.get("language") or "ar").strip() or "ar") == _e or b["book_id"] in _x)
         elif q7.get("edition_soft"):
             edition = None   # a preference only: the copies in the other language on the subject are offered
         else:
@@ -8375,6 +11166,20 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     # the publication year («after 2020»، «صدر حديثًا»): the work's first publication, or our edition's
     # year when that is unknown (QA2 2026-10-09; original year ORIGYR 2026-10-11)
     pub_missing = False
+    _lm43 = " ".join(normalize(re.sub(r"[؟?!.،,]", " ", user_messages[-1])).split()).lower()
+    # QADFIX45 (QAD 2026-11-20 case 25.2, medium; the QADFIX43 23.1 family): «أبي أحدث شي نزل منها» after «دار الآداب اللبنانية» → 2024 / 2023
+    # works while 3368 / 3663 / 3761 / 4087 are 2026 editions: the interpreter gave no years then (the newest order only), so the rule
+    # never ran — the newest of a publisher is its newest editions whether or not years were read
+    # (with no years read, «جديد» alone may be «something else»: only «أحدث / أجدد / آخر إصدار …» then)
+    if (publisher_name and not author_only and not prefs.get("awards")
+            and re.search(r"(?:^| )(?:احدث|الاحدث|اجدد|الاجدد|اخر اصدار|اخر اصدارات|اخر ما|اخر شي|اخر كتاب|اخر الكتب|latest|newest|most recent"
+                          + (r"|جديد|الجديد|جديدهم|جديدها" if pub_years else "") + r")(?: |$)", _lm43)
+            and not re.search(r"(?:^| )(?:19|20)\d\d(?: |$)|[١٢][٠٩][٠-٩][٠-٩]", _lm43)):
+        # QADFIX43 (QAD 2026-11-18 case 23.1, medium): «وش أحدث شي عندكم من دار مسكلياني؟» → 2025 / 2023 works while its 2026 editions are in
+        # stock: the newest of a publisher are its newest editions (books.publication_year), newest first, the year said — not «works first
+        # published from 2023»
+        pub_years = None
+        it["pub_newest43"] = publisher_name
     if pub_years and not author_only:
         lo, hi = pub_years
         if not it.get("first_publication") and lo and lo >= time.localtime().tm_year - NEW_RELEASE_YEARS:
@@ -8393,6 +11198,8 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
             y = first_published(b) if it.get("first_publication") else year_for_new(b)
             if y is None:
                 return False
+            if any(a <= y <= z for a, z in it.get("pub_gaps51") or ()):
+                return False   # QADFIX51 (case 33.1): «الخمسينات أو السبعينات» is not the sixties
             return (not lo or y >= lo) and (not hi or y <= hi)
         y_pool = [b for b in pool if _pub_ok(b)]
         if not y_pool:
@@ -8436,6 +11243,12 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     # the price («رواية ما تتعدى ٢٥ ريال»، «بعشرة ريال»): a limit on books.price that stays until lifted; the
     # words are never a subject («ريال» once brought a book about Real Madrid; QAFIX 2026-10-11, case 16)
     price_max, cheapest = chat_rules.price_wish(user_messages)
+    if not chat_rules.price_wish([_last_msg])[0] and not re.search(r"(?:مو|مب|ما|غير) (?:مهم|يهم|شرط) (?:ال)?سعر|any price", normalize(_last_msg)):
+        # QADFIX54 (QAD 2026-11-29 case 5.2): the new budget the interpreter read («الميزانية نحو ٦٠ ريال») when the visitor's own words were
+        # not read as one — only with that number in the visitor's message
+        _pp54 = chat_rules.price_from_phrases54(unsupported, _last_msg)
+        if _pp54:
+            price_max, it["price_phrase54"] = _pp54, _pp54
     if "price" in drops:
         price_max = None
     price_missing = False
@@ -8457,6 +11270,12 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         _pu30 = [u for u in unsupported if chat_rules.is_pages_phrase(u)]
         if _pu30:
             pages_max, pages_min = chat_rules.page_limit(_pu30)
+    if (it.get("intent") == "compare" and not it.get("mentioned_titles") and len(user_messages) > 1 and "pages" not in drops
+            and chat_rules.page_limit(user_messages) != chat_rules.page_limit(user_messages[:-1])):
+        # QADFIX54 (QAD 2026-11-29 case 40.2, grave): "ok over 300 is fine then, which is the shortest?" after Russian classics under 300 →
+        # a comparison of English books that were never asked for (Of Mice and Men): a page limit changed now, with no book named, is a new
+        # search under the new limit (the Russian / English wishes kept), not a comparison of what is at hand
+        it["intent"], it["compare_limit54"] = "recommend", True
     if chat_rules.absolute_asked(_last_msg):
         # QADFIX29 #2 (QAD 2026-11-06 case 4.2, grave): «وش أقصر رواية عندكم أصلاً؟» after «بين ٨٠ و١٥٠ صفحة» — only a limit said now
         pages_max, pages_min = chat_rules.page_limit([_last_msg])
@@ -8467,6 +11286,16 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         # QADFIX32 #2 (QAD 2026-11-09 case 1.1, grave): «أضخم كتاب تاريخ» — the longest the model reads in any wording counts too (as
         # QADFIX12 #4 did for «shortest»; Ibrahim 2026-10-22: «المفروض النموذج يفهم هالشيء»); the word list stays a second reader
         _longest27 = "longest"
+    if not _longest27 and chat_rules.big_asked48(_last_msg) and "pages" not in drops:
+        # QADFIX48 (case 4.1): «رواية حرب ضخمة … تقعد معاها شهر كامل» — a big book is the longest, ordered from page_count
+        _longest27, it["longest48"] = "longest", True
+    if (not _longest27 and author_only and "pages" not in drops and not chat_rules.shortest_asked(_last_msg)
+            and "how long" not in _last_msg.lower() and not it.get("about_shown")
+            and re.search(r"(?:^| )[و]?(?:ال)?(?:طويل|طويله|long|longer)(?: |$)", " ".join(normalize(re.sub(r"[؟?!.،,]", " ", _last_msg)).lower().split()))
+            and not re.search(r"(?:مو|مب|مش|ما|لا|غير|not|no) (?:\S+ )?(?:ال)?(?:طويل|طويله|long)", " ".join(normalize(_last_msg).lower().split()))):
+        # QADFIX48 (QAD 2026-11-23 case 2.3, minor): «وعندكم له رواية طويلة؟» (Zweig) → 400 pages and «سر حارق» 144: of one author's books,
+        # «a long one» is his longest first
+        _longest27, it["long_author48"] = "longest", True
     if _longest27 == "longer" and last_batch and not pages_min:
         _lbp27 = [all_books[i].get("page_count") or 0 for i in last_batch if i in all_books]
         if max(_lbp27 or [0]) > 0:
@@ -8580,6 +11409,15 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     similar_author = (not author_only and author_request.get("mode") in ("similar", "both")
                       and bool(str(author_request.get("full_name") or author_request.get("name_as_written") or "").strip()))
     scored = score_books(pool, prefs, pprefs, cards)
+    if it.get("female_lead47") and not author_only:
+        # INBOX1121: the books whose summary opens on a woman or a girl come first among those the request allows
+        _fl_ids47 = {b["book_id"] for _s, _r, b in scored if (b.get("genre") or "").strip() in _FICTION47 and female_lead47(b)}
+        if _fl_ids47:
+            _flr47 = "a woman or a girl at its centre (its summary)" if language == "en" else "بطلته امرأة أو فتاة (من نبذته)"
+            scored = sorted(((s + 5 if b["book_id"] in _fl_ids47 else s, ([_flr47] if b["book_id"] in _fl_ids47 else []) + r, b)
+                             for s, r, b in scored), key=lambda x: x[0], reverse=True)
+            it["female_lead_ids47"] = len(_fl_ids47)
+            it["_fl_set47"] = _fl_ids47
     if _phys:
         # QADFIX14 #2: a physical wish found in the book's own title or summary («سلسلة الكتب القماشية» for «كتب قماش»)
         def _phys_hit(b):
@@ -8594,10 +11432,56 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         # keeps the subject: a book just shown that fits the limit («أنثروبولوجيا الطعام والجسد» at 5.67) comes first
         _lb_ids = set(last_batch)
         scored = sorted(((s + (6 if b["book_id"] in _lb_ids else 0), r, b) for s, r, b in scored), key=lambda x: x[0], reverse=True)
+    _ser42 = series_word42(user_messages[-1], _author_names42(author_request)) if author_only else None
+    _sw45 = (max((strip_al(w) for w in normalize(it["series_author45"][0]).lower().split()), key=len)
+             if it.get("series_author45") else None)   # (QADFIX45: the series named picks it among his series)
+    _as43 = (author_series43([b for _s, _r, b in scored], _ser42 or _sw45)
+             if author_only and (parts_asked43(user_messages[-1]) or it.get("series_author45")   # QADFIX45: a series of ours named
+                                 or (_ser42 and not any(series_hit42(b, _ser42) for _s, _r, b in scored)))
+             else None)
+    if _as43:
+        # QADFIX43 (QAD 2026-11-18 case 5.1, grave): «أجزاء أغنية الجليد والنار لجورج مارتن كلها؟» — his one series in stock is the series
+        # asked, named as the visitor named it (a title asked that is no title of ours), its parts in order
+        _sn43, _sb43 = _as43
+        _lab43 = next((m for m in it["mentioned_titles"]
+                       if not any(chat_rules.title_key(b.get("title") or "") == chat_rules.title_key(m) for b in all_books.values())), None)
+        _ser42 = _lab43 or _ser42 or _sn43
+        _sh43 = [b["book_id"] for b in _sb43]
+        it["series42"] = (_ser42, _sh43)
+        it["series43"] = {"name": _sn43, "label": _ser42, "said": _lab43, "parts": [(b["book_id"], b.get("series_position")) for b in _sb43]}
+        scored = sorted(((s + (8 + (len(_sh43) - _sh43.index(b["book_id"])) / 100 if b["book_id"] in _sh43 else 0),
+                          ([f"من سلسلة «{_sn43}»"] if b["book_id"] in _sh43 else []) + r, b)
+                         for s, r, b in scored), key=lambda x: x[0], reverse=True)
+        _ser42 = None
+    if _ser42:
+        # QADFIX42 (QAD 2026-11-17 case 49.1, grave): «عندكم سلسلة جورج حقت ستيفن هوكينغ كلها؟» → «ما أقدر أتأكد» + his adult books: the
+        # series named with the author is the request — the author's books whose title or series carries its name come first
+        _sh42 = [b["book_id"] for _s, _r, b in scored if series_hit42(b, _ser42)]
+        if _sh42:
+            it["series42"] = (_ser42, _sh42)
+            scored = sorted(((s + (8 if b["book_id"] in _sh42 else 0), ([f"من «سلسلة {_ser42}»"] if b["book_id"] in _sh42 else []) + r, b)
+                             for s, r, b in scored), key=lambda x: x[0], reverse=True)
     if "gift" in (pprefs.get("use_cases") or ()):
         # QADFIX14 م6 (case 44.2): a gift («هدية لمديرتي») is not a book with bold scenes when others fit
         scored = sorted(((s - (4 if _medium_or_better(cards.get(b["book_id"]), "sensitive_content", "sexual_content") else 0), r, b)
                          for s, r, b in scored), key=lambda x: x[0], reverse=True)
+    if (era_said(user_messages[-1]) and not author_only
+            and re.search(r"(?:^| )[وب]?(?:ال)?ادب(?: |$)|literature", " ".join(normalize(user_messages[-1]).split()).lower())):
+        # QADFIX45 (QAD 2026-11-20 case 5.1, grave): «ادب من جيل النهضة العربية، شي من اواخر القرن التاسع عشر ومطلع العشرين» — the
+        # literature of those years first («العبرات»، «الأيام»، «دعاء الكروان»، «إبراهيم الكاتب»), then their other works
+        scored = sorted(((s + (3 if (b.get("genre") or "").strip() in _LIT45 else 0), r, b) for s, r, b in scored),
+                        key=lambda x: x[0], reverse=True)
+        it["era_lit45"] = True
+    if (era_said(user_messages[-1]) == (1837, 1901) and not author_only and not prefs.get("original_languages")
+            and not it.get("author_countries")):
+        # QADFIX48 (case 39.1): the Victorian age is Britain's: among the books of those years, a British author's first (as DECIDE1118 gives
+        # an era named by its rulers its place)
+        _or48 = book_origins()
+        _uk48 = lambda b: bool(re.search(r"بريطانيا|المملكه المتحده|انجلترا|انكلترا|اسكتلندا|ايرلندا|ويلز", _or48.get(b["book_id"], "")))
+        if any(_uk48(b) for s, r, b in scored if s > 0):
+            scored = sorted(((s + (3 if _uk48(b) else 0), (["كاتبه بريطاني"] if _uk48(b) else []) + r, b) for s, r, b in scored),
+                            key=lambda x: x[0], reverse=True)
+            it["era_ruler48"] = "بريطانيا"
     if publisher_name:
         scored = [(s + 1, ["من إصدارات «" + publisher_name + "»"] + r, b) for s, r, b in scored]
     if reader_age is not None:
@@ -8622,23 +11506,32 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
               if isinstance(r, dict) and r.get("relation") == "rejected"}
     _mt38 = [m for m in it["mentioned_titles"] if " ".join(normalize(m).split()) not in _rej38
              and not ((lambda _h: bool(_h) and all(b["book_id"] in shown for b in _h))(match_titles([m], all_books)))]
-    if (reader_age is not None and 12 <= reader_age <= 13 and pprefs.get("audience") == "children" and not author_only
+    _kw36 = (list(prefs.get("subgenres") or []) + list(prefs.get("soft_subgenres") or []) + list(relaxed_subgenres or []))
+    # QADFIX48 (QAD 2026-11-23 cases 5.1–5.3, medium; the QADFIX47 18.1 family): «ولدي عمره ١٠ ويموت في حكايات الأشباح» → picture books for
+    # 5 and «ما لقيت كتابًا عن الأشباح», while 3644 «كتاب المقبرة» (recorded 10+, keywords «أشباح») stands on the young readers' shelf: a
+    # reader of 9–11 with a kind or a subject asked also gets that shelf's books of it, only those recorded for his age or younger
+    _young48 = (reader_age is not None and 9 <= reader_age <= 11
+                and bool(kind_keys36(_kw36) or kind_keys36(unsupported) or kind_families37(_kw36 + list(unsupported))))
+    if (reader_age is not None and (12 <= reader_age <= 13 or _young48) and pprefs.get("audience") == "children" and not author_only
             and not _mt38
             and not re.search(r"(?:^| )(?:رف )?(?:ال|لل)?اطفال(?: |$)|kids|children", normalize(user_messages[-1]))):
         _avoid36 = tuple(sorted(pprefs.get("avoid") or ()))
-        _kw36 = (list(prefs.get("subgenres") or []) + list(prefs.get("soft_subgenres") or []) + list(relaxed_subgenres or []))
         _keys36 = kind_keys36(_kw36) or kind_keys36(unsupported)
         _subj36 = kind_keys36(unsupported) if kind_keys36(_kw36) else set()
-        _kinds36 = young_kinds33(_kw36 + list(unsupported))
+        # QADFIX48 (cases 43.2, 48.2): «ثريلر نفسي»، «رعب» for a boy of 12 — every kind family (thriller, horror, romance …), not only
+        # fantasy / mystery
+        _kinds36 = kind_families37(_kw36 + list(unsupported))
         _block36 = set(AGE_BLOCKING["young_adult"]) | SEVERE_ONLY
 
         def _ya_ok36(b):
             _c36 = cards.get(b["book_id"])
+            if _young48 and reader_age < 12 and not (b.get("age_min") is not None and b["age_min"] <= reader_age):
+                return False   # QADFIX48: under 12, only a young readers' book recorded for his age
             return not (b["book_id"] in shown or not is_available(b) or not b.get("active", 1) or not ya_shelf36(b, _c36)
                         or not all(h(b) for h in hard) or not age_allowed(_c36, "young_adult", _avoid36, b, reader_age)
                         or any(_warning_blocks(_c36, "young_adult", c) for c in _block36)
                         or avoided_in_text33(b, _avoid36) or not refusals_ok(b, _c36, prefs, exclusions) or age_fit(b, reader_age) < 0
-                        or (prefs.get("subgenres_exclude") and matching_subgenres(b, prefs, key="subgenres_exclude", card=_c36)))
+                        or (refused_kind50(b, prefs, _c36)))
         _yk36 = []
         for b in sorted(all_books.values(), key=lambda b: b["book_id"]):
             if not _ya_ok36(b):
@@ -8665,6 +11558,12 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
             _rest36 = [x for x in scored if x[2]["book_id"] not in _ids36]
             _cov36 = [s for s, _r, b in _rest36 if s > 0 and age_covers32(b, reader_age)]
             _top36 = max(_cov36 or [s for s, _r, _b in _rest36 if s > 0] or [1])
+            if (_keys36 or _kinds36) and _rest36:
+                # QADFIX48 (QAD 2026-11-23 cases 43.2, 48.2, medium): «ثريلر نفسي، للولد عمره ١٢» → a life-skills set for 1–5; «رعب … ابي رواية
+                # مو قصة صغار» → «رجال صغار» / «خدمة كيكي», while «لغز اللافندر» (13), We Were Liars (12) and Zafón's «أمير الضباب» (12) are on
+                # the young readers' shelf: with a kind asked, its books of that kind come right after the best book found (the children's
+                # books covering the reader's age often score low), never under every children's book of no kind
+                _top36 = max(_top36, max([s for s, _r, _b in _rest36 if s > 0] or [1]) - 0.5)
             _new36 = [(_top36 - 0.01 * (n + 1), r, b) for n, (r, b) in enumerate(ya_kid36)]
             scored = sorted(_rest36 + _new36, key=lambda x: x[0], reverse=True)
             it["ya_kid36"] = [b["book_id"] for _r, b in ya_kid36]
@@ -8706,12 +11605,18 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                 if (b["book_id"] in _in30 or b["book_id"] in shown or not is_available(b) or not b.get("active", 1) or not _ya_shelf30(b)
                         or not all(h(b) for h in hard)):
                     continue
+                if (prefs.get("translated") or prefs.get("original_languages")) and not origin_allowed(b, prefs):
+                    # QADFIX46 (QAD 2026-11-21 case 20.2, medium): «ابي شي عربي مو مترجم» for a reader of 16 → «ما عندي فانتازيا عربية
+                    # أصلية» and Zafón / Ende (translated) from this shelf, while «الشيهانة» (Arabic fantasy) was a candidate: the shelf's
+                    # books keep the visitor's original-language wish like every other book
+                    it["not_translated46"] = True
+                    continue
                 _c30 = cards.get(b["book_id"])
                 if not age_allowed(_c30, "young_adult", _avoid30, b, reader_age):
                     continue
                 if avoided_in_text33(b, _avoid30):
                     continue   # QADFIX33 #1: its own summary speaks of the content refused («فيها قتل ودماء»)
-                if prefs.get("subgenres_exclude") and matching_subgenres(b, prefs, key="subgenres_exclude", card=_c30):
+                if refused_kind50(b, prefs, _c30):
                     continue
                 if _real30 and re.search(r"فانتازيا|فنتازيا|خيال|رعب|خوارق|سحر|ساحر|تنين|تنانين|اشباح|fantasy|horror|science fiction|magic|dragon",
                                          normalize(" ".join(_json_list(b.get("subgenres"))) + " " + (b.get("title") or "") + " "
@@ -8737,7 +11642,8 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                 if (b["book_id"] in shown or not is_available(b) or not b.get("active", 1) or _ya_shelf30(b)
                         or not kid_shelf32(b, _c32) or not age_covers32(b, reader_age) or not all(h(b) for h in hard)
                         or not age_allowed(_c32, "young_adult", _avoid30, b, reader_age) or not refusals_ok(b, _c32, prefs, exclusions)
-                        or avoided_in_text33(b, _avoid30)):   # QADFIX33 #1
+                        or avoided_in_text33(b, _avoid30)   # QADFIX33 #1
+                        or ((prefs.get("translated") or prefs.get("original_languages")) and not origin_allowed(b, prefs))):   # QADFIX46
                     continue
                 _fits32 = (_in32.get(b["book_id"], 0) > 0 or (prefs.get("subgenres") and matching_subgenres(b, prefs, card=_c32))
                            or (prefs.get("soft_subgenres") and matching_subgenres(b, prefs, "soft_subgenres", card=_c32)))
@@ -8781,7 +11687,9 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                 if (b["book_id"] in shown or not is_available(b) or not b.get("active", 1) or not (_ya_shelf30(b) or _kid33)
                         or (_kid33 and not age_covers32(b, reader_age)) or not all(h(b) for h in hard)
                         or not age_allowed(_c33, "young_adult", _avoid30, b, reader_age) or not refusals_ok(b, _c33, prefs, exclusions)
-                        or avoided_in_text33(b, _avoid30) or (reader_age is not None and age_fit(b, reader_age) < 0)):
+                        or avoided_in_text33(b, _avoid30) or (reader_age is not None and age_fit(b, reader_age) < 0)
+                        # QADFIX46 (case 20.2): «مو مترجم» holds for these shelves' books too
+                        or ((prefs.get("translated") or prefs.get("original_languages")) and not origin_allowed(b, prefs))):
                     continue
                 _w33 = young_kind_word33(b, _kinds33)
                 if _w33:
@@ -8816,8 +11724,17 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
             # young path by QADFIX33 #2) keeps the ordering only — adult books with no content record are not left out for him; the
             # leaving out stays for 12–15, an unsaid age, and the young readers' shelf named
             _rule30b = _yas30 or reader_age is None or reader_age <= 15
+            # QADFIX57 (QAD 2026-12-02 case 36.2, grave): «ما يحب الرعب ولا الغموض، يحب كورة القدم» for a boy of 13 — the rule's «two
+            # young-shelf books that fit» held by score alone, and every football book (adult shelf, no content record) was left out, so
+            # the answer was «ما لقيت». With a subject asked, the young books that count are those on the subject; with fewer than two,
+            # the books on the subject are not left out (Ibrahim 2026-11-07 «ب»: fewer than two → ordering only)
+            _ck57 = _content_known30
+            _on57e = subject_pred57(unsupported, all_books) if not author_only else None
+            if _on57e and sum(1 for x in scored if (_ya_shelf30(x[2]) or _young30b(x[2])) and _on57e(x[2])) < 2:
+                _ck57 = lambda b, _k=_content_known30, _o=_on57e: _k(b) or _o(b)
+                it["ya_subject57"] = True
             if _rule30b:
-                scored, _out30b = drop_unknown_adult30b(scored, _ya_shelf30, _content_known30, _young30b)
+                scored, _out30b = drop_unknown_adult30b(scored, _ya_shelf30, _ck57, _young30b)
             else:
                 _out30b = set()
             if _out30b:
@@ -8826,17 +11743,30 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                 # QADFIX31 #3 (QAD 2026-11-08 case 5.1, medium): «الجوالون» and «رحلات الطرشجي الحلوجي» (adult, no content record) came back
                 # through the subject search («الرحلات / الاستكشاف») after the others like them were left out: the rule is kept as a test
                 # applied again after every path that adds books, and in the final check
-                _ya_pred30b = (lambda b, _s=_ya_shelf30, _k=_content_known30, _y=_young30b: not _s(b) and not _y(b) and not _k(b))
+                _ya_pred30b = (lambda b, _s=_ya_shelf30, _k=_ck57, _y=_young30b: not _s(b) and not _y(b) and not _k(b))
                 _ya_fit31 = [(s, r if any("رف اليافعين" in str(x) or "young readers" in str(x) for x in r)
                               else [("from the young readers' shelf" if language == "en" else "من رف اليافعين")] + r, b)
                              for s, r, b in scored if s > 0 and _ya_shelf30(b)]
             ya_unknown30 = [x[2]["title"] for x in scored[:6] if not _ya_shelf30(x[2]) and not _content_known30(x[2])]
-    if language == "en" and not edition:
+    _ar_ok54 = any(chat_rules._AR_ALLOW54.search(str(t or "")) for t in user_messages[-2:])
+    if language == "en" and not edition and not it.get("lang_lifted52") and not _ar_ok54:
         # the English chat: books in English higher — a visitor writing in English was given two Arabic novels
         # without a word about their language (QAD 2026-10-14, case 41.1); an Arabic copy that fits much better
         # can still come, and the guidance has the model say its language
-        scored = sorted(((s + (3 if (b.get("language") or "ar") == "en" else 0), r, b) for s, r, b in scored),
-                        key=lambda x: x[0], reverse=True)
+        # QADFIX54 (QAD 2026-11-29 cases 15.1–15.3, medium): "burned out … something warm and comforting" → On Tyranny and The Fall: the bonus
+        # lifted every English book over the warm Arabic ones («حجرتان وصالة»، «حلم على نهر»، «مكتبة الأحلام السرية»). With a mood asked,
+        # only an English book of that mood gets it; after "Arabic is fine too" there is none (the Arabic copies are opened, not ranked down)
+        _m54 = [m for m in (pprefs.get("moods") or ()) if isinstance(m, str)]
+        # (replay of case 40.2: with a wish the books must meet — Russian originals, a kind — the bonus ranks the books that meet it; it never
+        # makes an English book that meets nothing a fit: «We should all be feminists» came as «the shortest Russian classic in English»)
+        _wish54 = bool(prefs.get("original_languages") or prefs.get("subgenres") or _m54)
+        def _en54(b, s):
+            if (b.get("language") or "ar") != "en" or (_wish54 and s <= 0):
+                return 0
+            if _m54 and not any(_medium_or_better(cards.get(b["book_id"]), "moods", m) for m in _m54):
+                return 0
+            return 3
+        scored = sorted(((s + _en54(b, s), r, b) for s, r, b in scored), key=lambda x: x[0], reverse=True)
     # QADFIX37 (Ibrahim 2026-11-13 «ب»; QAD 2026-11-12 cases 31.1 / 49.2): a grown-up who writes in English (or asks for copies in one
     # language) and asks for a kind of story of which the adult shelves hold fewer than two in that language also gets the young readers'
     # shelf books of that kind in that language, right after the adult ones of the kind; every stated wish, refusal and the content to
@@ -8872,7 +11802,7 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                             # the content to avoid
                             or not meets_constraints(b, _c, dict(prefs, subgenres=[]), pprefs, exclusions, set(), form=False)
                             or avoided_in_text33(b, _avoid37)
-                            or (prefs.get("subgenres_exclude") and matching_subgenres(b, prefs, key="subgenres_exclude", card=_c))
+                            or (refused_kind50(b, prefs, _c))
                             or young_kind37(b, _c, _kp37, _fam37) is None)
             _yk37 = []
             _in37 = {x[2]["book_id"] for x in scored}
@@ -8930,8 +11860,12 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                             for r in _hd24["author"].get(a, [])) else 0
         scored = sorted(((s + 1 + _won24(b), [f"كاتبه من {_place}"] + r, b) for s, r, b in scored), key=lambda x: x[0], reverse=True)
     if child_theme:
-        scored = sorted(((s + 1 + theme_score.get(b["book_id"], 0),
-                          ([f"كتاب للصغار فيه {child_theme}"] if b["book_id"] in theme_score else []) + r, b)
+        _pf40 = set(it.get("poetry_shelf40") or ())   # QADFIX40 (case 19.2): the poetry shelf first for a teenager
+        # (above every other book, whatever lifts the young readers' shelf got before: QADFIX37's «من رف اليافعين» order)
+        _top40 = max(list(theme_score.values()) + [0]) + 1 + max([s for s, _r, _b in scored] + [0])
+        scored = sorted(((s + 1 + (_top40 if b["book_id"] in _pf40 else theme_score.get(b["book_id"], 0)),
+                          ([("from the poetry shelf" if language == "en" else "من رف الشعر")] if b["book_id"] in _pf40 else
+                           [f"كتاب للصغار فيه {child_theme}"] if b["book_id"] in theme_score else []) + r, b)
                          for s, r, b in scored), key=lambda x: x[0], reverse=True)
     # A subject the visitor named («عن الأندلس»، «أترك التسويف»): looked up in title, subjects and
     # summary; a book that covers it ranks first and says so (2026-10-06).
@@ -9007,7 +11941,13 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     unsupported = [u for u in unsupported if not (set(normalize(u).split()) <= _BOOK_DETAIL_WORDS)]
     if _carry_from and not unsupported and not prefs["genres"] and not prefs.get("subgenres"):
         # QADFIX6 (QAD 2026-10-18, case 2.2): «شي عربي» after «دراما عائلية» keeps the kind of book asked for
-        _cw = [w for w in normalize(_carry_from).split() if w not in chat_rules._REFINE and w not in _CARRY_FILLER]
+        # (QADFIX49, replay of case 48.3: never a message that only refuses something or asks for a clean book — «ما ابي فيه مخدرات،
+        # شي انظف» became the subject «مخدرات» after «ابيها بالعربي»)
+        _cws49 = normalize(re.sub(r"[؟?!.،,]", " ", _carry_from)).split()
+        _cw = [w for i, w in enumerate(_cws49) if w not in chat_rules._REFINE and w not in _CARRY_FILLER
+               and w not in keyword_prefs.NEGATORS and not keyword_prefs.negated(_cws49, i)]
+        if clean_wish(_carry_from):
+            _cw = []
         if _cw and len(_cw) <= 4:
             unsupported = [" ".join(_cw)]
     if _ESCAPE.search(" ".join(normalize(user_messages[-1]).split())):
@@ -9027,7 +11967,11 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                   and bool(_SERIES_WISH.search(" " + " ".join(normalize(user_messages[-1]).split()) + " "))
                   # QADFIX23 (QAD 2026-10-29, case 30.1, grave): "Hugo winners that are standalone, not part of a series" — a
                   # series refused is no series wish (the prize wish was lost to a list of series)
-                  and not _SERIES_REFUSED.search(" " + " ".join(normalize(user_messages[-1]).split()) + " "))
+                  and not _SERIES_REFUSED.search(" " + " ".join(normalize(user_messages[-1]).split()) + " ")
+                  # QADFIX49 (QAD 2026-11-24 case 29.1, grave): "any novels that were adapted into a TV series?" → "I can't confirm", no
+                  # card, while «أعمدة الأرض»، «الدون الهادئ»، «واحة الغروب» (series rows, historical) were the candidates: a TV series is
+                  # the screen, never a wish for a series of books (the series path put any book series in their place)
+                  and not screen_series_only49(user_messages[-1]))
     if _q7_series:
         unsupported = [u for u in unsupported if not _SERIES_WISH.search(" " + " ".join(normalize(u).split()) + " ")
                        and not re.search(r"مسلسل|اتابع|نتابع|متابعه", normalize(u))]
@@ -9051,10 +11995,26 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     # visitor names that our records do not hold is a prize wish, not a subject: never cut to a word of its name («الملتقى») and
     # matched against titles («ملتقى البحرين»); it stays among the wishes the search cannot apply
     _prize_phrases = [u for u in unsupported if prefs.get("awards")
-                      and any(w in topics.AWARD_WORDS or strip_al(w) in topics.AWARD_WORDS for w in normalize(u).split())]
+                      and (any(w in topics.AWARD_WORDS or strip_al(w) in topics.AWARD_WORDS for w in normalize(u).split())
+                           or _PRIZE_WISH42.search(" " + " ".join(normalize(u).split()) + " "))]   # QADFIX42 (case 12.1)
     # QADFIX29 #1 / #4 (QAD 2026-11-06 cases 2.1 and 10.2, grave): «بني الأحمر» / «قصر الحمراء» are «غرناطة»; «أحداث تقع في الستينات» is
     # «الستينات»
     unsupported = list(dict.fromkeys(decade_only29(place_alias29(u)) for u in unsupported))
+    # QADFIX42 (QAD 2026-11-17 cases 29.1–29.2, grave): «ملوك الطوائف» → «أبي كتاب تاريخ مو رواية» → «الطوائف» (sects) found «أبا الخيل ..
+    # النسب»: an era of a place named by its rulers is that place's history — the place is searched beside it (the era is never cut)
+    unsupported = list(dict.fromkeys(x for u in unsupported for x in ([u] + ([era_place42(u)] if era_place42(u) else [])
+                                                                       + era_places1118(u))))   # DECIDE1118 (QADFIX42 (c))
+    _ep18 = [p for u in unsupported for p in era_places1118(u)]
+    if _ep18:
+        it["era_places1118"] = list(dict.fromkeys(_ep18))
+    if any(" ".join(normalize(s).split()) in ("ويسترن", "western") for s in prefs.get("subgenres") or ()):
+        # QADFIX41 (replay of QAD 2026-11-16 case 34): «روايات ويسترن عن رعاة البقر» → «رعاه» searched as a subject, «ما لقيت» while a
+        # western is in stock: cowboys / the American West are the western kind itself, already asked
+        unsupported = [u for u in unsupported if not _WESTERN41.search(" " + " ".join(normalize(u).split()) + " ")]
+    if prefs.get("subgenres") and set(prefs.get("genres") or ()) <= {"رواية", "قصص قصيرة"}:
+        # QADFIX41 (replay of QAD 2026-11-16 case 34.2): «دراما وشخصيات» after «ويسترن» → «دراما» searched as a subject (books about drama),
+        # the western never a candidate and «ما عندنا ويسترن» said: beside a kind of novel, «دراما» is the drama in it, not a subject
+        unsupported = [u for u in unsupported if " ".join(normalize(u).split()) not in ("دراما", "الدراما", "درامي", "دراميه", "drama")]
     # QADFIX29 #5 (QAD 2026-11-06 case 1.2): «القائمة القصيرة» is the prize result asked (award_results), never a subject: it was searched
     # for, matched no book and «ما لقينا كتابًا متوفرًا له صلة بالجائزة» was said with eight shortlisted novels by women in stock
     if prefs.get("awards"):
@@ -9073,6 +12033,80 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     # QADFIX30 #4 (QAD 2026-11-07 case 45.1, grave): «بناء العادات» — the habits themselves are the subject too («معجزة الصباح: العادات
     # الـ6»), so the thing built / changed / kept is searched beside the whole phrase
     unsupported = list(dict.fromkeys(x for u in unsupported for x in ([u] + ([head_object30(u)] if head_object30(u) else []))))
+    if any(topics.football54(u) for u in unsupported):
+        # QADFIX54 (QAD 2026-11-29 cases 39.1–39.2, grave): a league, its clubs, its players, a cup are football itself («كرة القدم»)
+        # (QADFIX55 case 8.2: a player's name stays a subject too — «ميسي: القصة الكاملة» before the game's other books)
+        unsupported = list(dict.fromkeys(x for u in unsupported
+                                         for x in ([u] if topics.football_person55(u) else []) + [topics.football54(u) or u]))
+        it["football54"] = True
+    if any(topics.burnout57(u) for u in unsupported) or (unsupported and topics.burnout57(user_messages[-1]) and not author_only):
+        # QADFIX57 (QAD 2026-12-02 case 10.1, grave; INBOX1201 open item 1): «وصلت لمرحلة الاحتراق الوظيفي» → «احرق بعد الكتابة» / «سر حارق»
+        # while 5369 «هل أنت مستنزفة؟» (Nagoski, Burnout) is in stock: burnout is exhaustion and work stress in our records, never a book
+        # whose title burns something («احتراق / احرق / حارق»)
+        # (INBOX1201: «كتب عن الاحتراق الوظيفي» read as «الإرهاق النفسي، ضغط العمل» — the visitor's own word leads: «الإرهاق» first)
+        unsupported = list(dict.fromkeys(["الإرهاق"] + [topics.burnout57(u) or u for u in unsupported
+                                                       if "ارهاق" not in normalize(str(u)) or topics.burnout57(u)]))
+        it["burnout57"] = True
+    if any(chat_rules.quality_words57(u) for u in unsupported):
+        # QADFIX57 (QAD 2026-12-02 case 11.1, grave; INBOX1201 item 2): «أبي شي يشبهها في عمقها بس مو من الكتب اللي الكل يعرفها» → «في العمق:
+        # حوارات…» (the title has «العمق»): depth, a human touch, questions, being little known are how a book reads and how known it is,
+        # never a subject matched in titles; «not well known» orders the books by their readers' ratings (fewest first, below)
+        it["quality57"] = [u for u in unsupported if chat_rules.quality_words57(u)]
+        unsupported = [u for u in unsupported if not chat_rules.quality_words57(u)]
+    if any(chat_rules.less_known57(m) for m in user_messages[-2:]) and not author_only:
+        it["less_known57"] = True
+    _bed57 = (pprefs.get("audience") not in ("children",) and any(chat_rules.bedtime_said57(m) for m in user_messages[-3:])
+              and not any(re.search(r"(?:^| )(?:عن|حول|about) (?:ال)?(?:نوم|sleep)", " ".join(normalize(m).split()).lower()) for m in user_messages[-3:]))
+    if _bed57 and any(chat_rules.bedtime57(u) or strip_al(" ".join(normalize(u).split()).lower()) in ("نوم", "sleep") for u in unsupported):
+        # QADFIX57 (QAD 2026-12-02 cases 19.1–19.2, minor): «أبغى حاجة تهدي أعصابي قبل النوم» → then «نومًا هنيئًا» (a dark crime novel whose
+        # title has «النوم»): «قبل النوم» for a grown-up is when he reads, not what the book is about (a child's «قصص قبل النوم» stays)
+        _isbed57 = lambda u: chat_rules.bedtime57(u) or strip_al(" ".join(normalize(u).split()).lower()) in ("نوم", "sleep")
+        it["calm57"] = [u for u in unsupported if _isbed57(u)]
+        unsupported = [u for u in unsupported if not _isbed57(u)]
+    _refs54 = {" ".join(normalize(str(t)).split()) for t in list(it.get("mentioned_titles") or []) + [
+        (r.get("title") if isinstance(r, dict) else "") for r in it.get("references") or []] if t}
+    def _known55(name):
+        # QADFIX55 (case 5.1): a name the records know — an author record, or a word of the titles of a few books in stock («سقراط»)
+        try:
+            if authors.lookup(name):
+                return True
+        except Exception:
+            pass
+        _w = [strip_al(w) for w in chat_rules.title_key(name).split()]
+        if not _w or any(len(w) < 3 for w in _w):
+            return False
+        _n = sum(1 for b in all_books.values() if is_available(b)
+                 and set(_w) <= {strip_al(x) for x in chat_rules.title_key(b.get("title") or "").split()})
+        return 0 < _n <= 25
+    _ex54 = [x for x in chat_rules.example_names54(_last_msg, known=_known55)
+             if not match_titles([x], all_books, max_rank=0.5) and not any(normalize(x) in normalize(u) for u in unsupported)
+             and not any(" ".join(normalize(x).split()) in r or r in " ".join(normalize(x).split()) for r in _refs54)]
+    if _ex54 and not author_only and (unsupported or prefs.get("genres")):
+        # QADFIX54 (QAD 2026-11-29 case 46.1, grave): «سيرة لعالم مسلم قديم مثل ابن سينا أو الخوارزمي» — the people named as examples of the
+        # subject are searched too (a title named after «مثل» is a likeness, left to the references)
+        unsupported = list(dict.fromkeys(unsupported + _ex54))
+        it["examples54"] = _ex54
+    if (chat_rules.angle_within55(_last_msg) or it.get("angle56")) and not author_only and len(user_messages) > 1:
+        # QADFIX55 (case 6.2): «وفيه كتاب يعرضها من وجهة نظر أصحابها؟» — the angle is no subject; the idea named before (an ideology /
+        # movement: «الشيوعية»، «الوجودية» …) stays the subject when the interpreter gave none of it now
+        _id55 = lambda s: [w for w in normalize(s or "").split() if strip_al(w) in topics.IDEOLOGY54 or (w[:1] in "وبل" and strip_al(w[1:]) in topics.IDEOLOGY54)]
+        if not any(_id55(u) for u in unsupported):
+            for _pm55 in reversed(user_messages[:-1]):
+                _iw55 = _id55(_pm55)
+                if _iw55:
+                    unsupported = list(dict.fromkeys(unsupported + [_iw55[0][1:] if _iw55[0][:1] in "وبل" and strip_al(_iw55[0]) not in topics.IDEOLOGY54 else _iw55[0]]))
+                    it["angle_carried55"] = _iw55[0]
+                    break
+    _fld54 = [f for f in (topics.field54(u) for u in unsupported) if f]
+    if _fld54:
+        # QADFIX54 (QAD 2026-11-29 case 28.1, grave): «أبي كتاب يفهمني التضخم» → a Thomas Mann story («زمن التضخم» in its summary) while «الاقتصاد
+        # كما أشرحه لابنتي» is in stock: a concept of a field (inflation, recession, the stock market) also searches its field (economics)
+        unsupported = list(dict.fromkeys(unsupported + _fld54))
+        it["field54"] = _fld54
+    if any(plan_subjects40(u) for u in unsupported):
+        # QADFIX40 (case 6.1): a business plan → the books on starting a business are searched beside it
+        unsupported = list(dict.fromkeys(x for u in unsupported for x in ([u] + plan_subjects40(u))))
+        it["plan40"] = True
     # QADFIX31 #5 (QAD 2026-11-08 case 46.1, medium): «أبحث عن سيرة ذاتية لعالِم عربي» → «العلماء» matched a Meccan scholar's study and
     # «محمد رسول الحرية» (the Prophet's life), while «عصر العلم» (subjects «سيرة أحمد زويل العلمية») is in stock: with a life story asked,
     # «عالِم / العلماء» is also a scientist's life — «سيرة علمية» and «العلم» are searched beside it
@@ -9092,6 +12126,15 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         # QADFIX31 (QAD 2026-11-08 case 36.1, minor): «الشعر الشعبي» → «الأعمال الشعرية» of فاروق جويدة (فصيح) while «مخطوطة العسافي
         # (ديوان شعر - نبطي)» is in stock: Gulf popular poetry is «نبطي» in our titles and summaries
         unsupported = list(dict.fromkeys(unsupported + ["نبطي"]))
+    _llm45 = re.compile(r"(?:^| )(?:شات|تشات|شاة) ?(?:جي|ج) ?(?:بي|ب) ?(?:تي|ت)(?: |$)|chat ?gpt|(?:^| )gpt|(?:^| )(?:ال)?نماذج (?:ال)?(?:لغويه|لغه)"
+                        r"|(?:^| )(?:ال)?نموذج (?:ال)?لغوي|language models?|\bllms?\b|(?:^| )(?:جيميناي|جيمناي|جيميني)(?: |$)")
+    if any(_llm45.search(" " + " ".join(normalize(u).split()).lower() + " ") for u in unsupported + [user_messages[-1]]):
+        # QADFIX45 (QAD 2026-11-20 case 28.1, medium): «أبغى أفهم كيف يشتغل شات جي بي تي والنماذج اللغوية، كتاب مبسط» → «ما لقيت» + two books
+        # of Arabic rhetoric («اللغويه»), while «الذكاء الإصطناعي» (5374), «الحميمية الخوارزمية» (1216), «صناعات المستقبل» (5350) are in
+        # stock: a chatbot or a language model is artificial intelligence in our records
+        unsupported = list(dict.fromkeys([u for u in unsupported if not _llm45.search(" " + " ".join(normalize(u).split()).lower() + " ")]
+                                         + ["الذكاء الاصطناعي"]))
+        it["llm_ai45"] = True
     # QADFIX28 (QAD 2026-11-05 case 30.1): "Any Pulitzer winners on your shelves?" → «your» as a subject («None of our available books
     # is about «your»: show no book») and «17 books…» with no card — a wish made only of function words is no wish
     unsupported = [u for u in unsupported if not (normalize(u).split() and all(w in _FUNCTION28 for w in normalize(u).split()))]
@@ -9105,21 +12148,52 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         it["standalone39"] = _alone39
         _style38 = _style38 + _alone39
     topic_phrases = topics.searchable([u for u in unsupported if u not in _prize_phrases and u not in _style38], topic_index)
+    # QADFIX45 (case 6.1): a subject said with «عن / حول / about» whose words are too common to be searched («الحرب»: in more than 6% of
+    # the books) — kept for «the longest about it» below
+    _nal45 = lambda s: " ".join(strip_al(w) for w in normalize(re.sub(r"[؟?!.،,]", " ", s or "")).lower().split())
+    _lm45 = " " + _nal45(user_messages[-1]) + " "
+    _common45 = [u for u in unsupported if u not in _prize_phrases and u not in _style38 and u not in topic_phrases
+                 and topics.content_words(u) and _nal45(u)
+                 and re.search(r" (?:عن|حول|about|on) " + re.escape(_nal45(u)) + " ", _lm45)]
+    # QADFIX48 (case 4.1): «رواية حرب ضخمة» — the same too-common subject said in this message without «عن» («رواية حرب»، "a war novel"),
+    # for the longest order only
+    # (and a kind the interpreter gave as a subgenre only, «حرب», when its words are in this message)
+    _common48 = [u for u in list(dict.fromkeys(list(unsupported) + [s for s in list(prefs.get("subgenres") or []) + list(relaxed_subgenres or [])
+                                                                  if isinstance(s, str)]))
+                 if u not in _prize_phrases and u not in _style38 and u not in topic_phrases and u not in _common45
+                 and topics.content_words(u) and _nal45(u)
+                 and all(any(" " + f + " " in _lm45 or " " + strip_al(f) + " " in _lm45 for f in g) for g in topics.content_words(u))]
     topics_found, topics_mentioned, topics_semantic = [], [], []
     topic_widened = False
     # «شي ثاني» after «فوق السطح» (the only book with the whole subject «الخوف من الظلام»): the books already
     # shown do not count, so the subject falls back to its rarest word («الخوف» -> «خووويف») (QAD 2026-10-15, case 10.2)
     # QADFIX7 #2 (QAD 2026-10-19, case 39.2): «أقصر» after «السندباد الأعمى» (the only novel about the invasion of Kuwait) is
     # not «another one»: the book shown still has the subject, so «غزو الكويت» is not cut to «غزو»
+    # QADFIX42 (QAD 2026-11-17 case 32.2, grave): «بس أبي شي سعره أقل من ٥٠» after «عمر بن عبد العزيز: خامس الخلفاء» (34.06) was shown is
+    # a price limit on the same request, not «another one»: the book shown still has the subject
+    _price_now42 = bool(chat_rules.price_wish([user_messages[-1]])[0]) and (
+        len(user_messages) < 2 or chat_rules.price_wish([user_messages[-1]])[0] != chat_rules.price_wish(user_messages[:-1])[0])
     _another = (it["wants_new_options"] and shown
-                and (_ANOTHER_ONE.search(" " + normalize(user_messages[-1]) + " ") or not chat_rules.shortest_asked(user_messages[-1])))
+                and (_ANOTHER_ONE.search(" " + normalize(user_messages[-1]) + " ")
+                     or (not chat_rules.shortest_asked(user_messages[-1]) and not _price_now42)))
     _fresh = [b for b in pool_before if b["book_id"] not in shown] if _another else pool_before
+    # QADFIX49 (replay of QAD 2026-11-24 case 8.1): «كتاب عن التراث النجدي والعادات القديمة» → «قصيدة ذات الفروع» (its summary has «التراث»
+    # and «نجدية» apart) while «أحوال المرأة النجدية»، «رحلة الحج النجدية» were never looked at: a subject made of a frame and a place's
+    # adjective also searches the place itself («النجدي»), as its own subject beside the whole one
+    for _p49 in list(topic_phrases):
+        _pw49 = [w for w in normalize(str(_p49)).split()]
+        if len(_pw49) >= 2:
+            for _w49 in _pw49[1:]:
+                if (strip_al(_w49) in topics.NISBA49 or strip_al(_w49) in topics.PLACE_NISBA49) and _w49 not in topic_phrases:
+                    topic_phrases = list(topic_phrases) + [_w49]
+                    it["place_subject49"] = _w49
+    _uncut40 = list(topic_phrases)   # QADFIX40 (case 5.1): the subjects as asked, before any cut to their rarest word
     if topic_phrases and not any(topics.match(topic_phrases, b["book_id"], topic_index)[0] for b in _fresh):
         # no book in stock has the whole subject: its rarest word alone («سقوط غرناطة» -> «غرناطة») (QA 2026-10-08)
         # QADFIX30 #4 (QAD 2026-11-07 case 45.1, grave): «بناء العادات» was cut to «بناء» («لدى بناء سور الصين»، «بناء الأهرامات»): the
         # thing built, kept, changed… is the subject, never the verbal noun in front of it
-        core = [w for w in ((head_object30(p) or topics.core_word(p, topic_index)) for p in topic_phrases if not no_cut(p)) if w
-                and core_hits_ok(w, _fresh, topic_index)]
+        core = [w for w, p in (((head_object30(p) or topics.core_word(p, topic_index)), p) for p in topic_phrases if not no_cut(p)) if w
+                and not event_cut45(w, p) and core_hits_ok(w, _fresh, topic_index)]
         if core and any(topics.match(core, b["book_id"], topic_index)[0] for b in _fresh):
             topic_phrases = core
     elif len(topic_phrases) > 1:
@@ -9131,6 +12205,8 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                 _new.append(p)
                 continue
             c = None if no_cut(p) else (head_object30(p) or topics.core_word(p, topic_index))   # QADFIX30 #4
+            if c and event_cut45(c, p):
+                c = None   # QADFIX45 (case 14.1): «معركة ستالينغراد» is never «معركه»
             _new.append(c if c and core_hits_ok(c, pool_before, topic_index) else p)
         topic_phrases = list(dict.fromkeys(_new))
     # A book whose own title is the subject asked for («ما هو التصوف؟» for «كتاب في التصوف الإسلامي») is
@@ -9170,6 +12246,29 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                 if _ex7:
                     pool = pool + _ex7
                     scored = scored + score_books(_ex7, _p7, pprefs, cards)
+        _g45 = set(prefs.get("genres") or ())
+        _said45 = " " + " ".join(strip_al(w) for w in normalize(" ".join(user_messages)).split()) + " "
+        if (_g45 and not (_g45 & _Q7_FICTION) and not any(" " + strip_al(normalize(g)) + " " in _said45 for g in _g45)
+                and sum(1 for b in pool if topics.match(topic_phrases, b["book_id"], topic_index)[1]) < 3):
+            # QADFIX45 (QAD 2026-11-20 case 14.1, medium): «مهتم بمعركة ستالينغراد وأحداث الحرب الكونية الثانية» → «رسائل إلى سارتر» and
+            # Unbroken only: the interpreter guessed the history shelf, which holds two books on the war, while «وقت للحب ووقت للموت»
+            # (subjects «الحرب العالمية الثانية») and five more novels recorded on it are in stock. A shelf the visitor never named does
+            # not hide the novels whose own recorded subjects are the subject (never a title's or a summary's word alone)
+            _in45 = {b["book_id"] for b in pool}
+            # (QADFIX45 case 28.1: the same for the books of other non-fiction shelves whose title or subjects are on it — «الحميمية
+            # الخوارزمية»، «صناعات المستقبل» beside «الذكاء الإصطناعي» on the science shelf the interpreter guessed)
+            _nv45 = [b for b in pool_before if b["book_id"] not in _in45 and all(h(b) for h in hard) and is_available(b)
+                     and any((topics.match([p], b["book_id"], topic_index)[0] == topics.SUBJECTS)
+                             if (b.get("genre") or "").strip() in _Q7_FICTION
+                             else (topics.match([p], b["book_id"], topic_index)[0] >= topics.SUBJECTS) for p in topic_phrases)]
+            if _nv45:
+                _p45 = dict(prefs, genres=set(), subgenres=[], soft_subgenres=[])
+                _nv45 = sorted(constrain_relaxing(_nv45, _p45, pprefs, exclusions, cards)[0],
+                               key=lambda b: (((b.get("language") or "ar") == "en") != (language == "en"), b["book_id"]))[:4]
+                if _nv45:
+                    it["subject_novels45"] = [b["book_id"] for b in _nv45]
+                    pool = pool + _nv45
+                    scored = scored + score_books(_nv45, _p45, pprefs, cards)
         # QADFIX27 #2 (QAD 2026-11-04 case 7.1, grave; 11-01 32 and 11-03 36.1 class; 11-04 16.2): «قصة تاريخية تصير في غرناطة أيام بني
         # الأحمر» → «ما لقيت…» while «غرناطة (آخر الأيام)» and «ثلاثية غرناطة» are in stock: the novels about «الأندلس» (the same-as
         # words of «غرناطة») had the tag «رواية تاريخية» and filled the pool, and the two with the place itself in their title, and no
@@ -9221,6 +12320,11 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     # throws away what the visitor asks for now («ابيها لكاتبة خليجية» after «دراما عائلية» ended with one
     # play about drama instead of Gulf novelists; QAFIX 2026-10-11, case 5)
     _topic_now = any(f & _said_in([user_messages[-1]]) for p in topic_phrases for f in topics.content_words(p))
+    if topic_phrases and not _topic_now and _SAME_SUBJ52.search(" " + " ".join(normalize(user_messages[-1]).split()).lower() + " "):
+        # QADFIX52 (QAD 2026-11-27 case 31.3, minor): «فيه شي مترجم عن نفس الموضوع؟» after books on the fall of Granada → 872 and «مفاتيح
+        # اورشليم القدس» (the Franks and Egypt): «نفس الموضوع / same subject» names the subject in force as if said again
+        _topic_now = True
+        it["same_subject52"] = True
     if topic_phrases and _topic_now and not author_only and not similar_author and not publisher_name and not any(
             topics.match(topic_phrases, b["book_id"], topic_index)[0] or b["book_id"] in sem_ids for _, _, b in scored):
         # «أبغى كتب عن إيران» after Russian short biographies: the subject is searched in the whole
@@ -9228,7 +12332,10 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         o_prefs, o_pprefs = _open_prefs(prefs), _open_pprefs(pprefs)
         wide = [b for b in pool_before if all(h(b) for h in hard)
                 and (topics.match(topic_phrases, b["book_id"], topic_index)[0] or b["book_id"] in sem_ids)]
-        wide, w_labels, o_prefs, _ = constrain_relaxing(wide, o_prefs, o_pprefs, _open_excl, cards)
+        if o_prefs.get("subgenres"):   # QADFIX49 (case 6.1): the kind said now is never relaxed here
+            wide, w_labels = constrain(wide, o_prefs, o_pprefs, _open_excl, cards)
+        else:
+            wide, w_labels, o_prefs, _ = constrain_relaxing(wide, o_prefs, o_pprefs, _open_excl, cards)
         # «أدب روسي» earlier, «صراع النفس» now and no Russian book on it: say so and ask (staff chat 2026-10-10)
         langs_left = [l for l in (prefs.get("original_languages") or ()) if l not in (o_prefs.get("original_languages") or ())]
         if wide:
@@ -9239,8 +12346,22 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     if topic_phrases:
         rescored = []
         _event_said = bool(_EVENT_WORDS.search(normalize(" ".join(user_messages))))
+        _lit41 = literal_title_runs41((register_msgs or user_messages)[-1] if (register_msgs or user_messages) else "", topic_phrases)
+        # QADFIX51 (QAD 2026-11-26 case 36.2, grave): «تبي شي رومانسي او عن المدرسة» for a girl at high school → «تاريخ المدرسة النصرية
+        # بغرناطة» and the self-help «مدرسة الحياة»: for a young reader, school is the frame of a story (a pupil's life) — found in stories
+        # and the young readers' shelves, never a history or a self-help title's «مدرسة»
+        _school51 = [p for p in topic_phrases if school_frame51(p)] if pprefs.get("audience") in ("children", "young_adult") else []
         for s, r, b in scored:
             ts, about, mentioned = topics.match(topic_phrases, b["book_id"], topic_index)
+            if _school51 and (about or mentioned) and (b.get("genre") or "").strip() not in _Q7_FICTION:
+                about, mentioned = [x for x in about if x not in _school51], [x for x in mentioned if x not in _school51]
+                ts = topics.match([p for p in topic_phrases if p not in _school51], b["book_id"], topic_index)[0] if (about or mentioned) else 0
+            if ts and _lit41 and title_has_run41(b.get("title"), _lit41):
+                # QADFIX41 (QAD 2026-11-16 case 43.1, medium): «قصص الأنبياء لطفل عمره ٦» → two «قصص الحيوان في القرآن» books, while
+                # «سلسلة قصص الأنبياء» (the visitor's own words as its title) came only when named: the title carrying the visitor's
+                # own words of the subject, in his order, comes first
+                ts += topics.TITLE
+                it.setdefault("literal_title41", []).append(b["book_id"])
             if not _event_said and (about or mentioned):
                 _txt = " ".join(str(b.get(k) or "") for k in ("title", "summary", "hook", "subjects"))
                 _ev = [p for p in about + mentioned if months_in(p) and all(month_as_event(m, _txt) for m in months_in(p))]
@@ -9269,8 +12390,19 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                 ts += 2
             if about or mentioned or close:
                 topic_ids.add(b["book_id"])
+            if len(topic_phrases) >= 3 and len(set(about) | set(mentioned)) >= 2:
+                # QADFIX50 (INBOX1124, library conversation 2026-11-24 10:51): «كتب عن النائجين من الحرب العالمية الأولى أو اهاليهم» → «ما لقيت
+                # كتابًا مخصصًا» with «شؤون عائلية» (families only), while «يريفان» (558: the war and its survivors) dropped out of facts: with
+                # three subjects or more, a book that carries more of them comes before one strong on a single subject
+                ts += topics.TITLE * (len(set(about) | set(mentioned)) - 1)
             rescored.append((s + ts * 2, r, b))
         scored = sorted(rescored, key=lambda x: x[0], reverse=True)
+        if it.get("story_style44"):
+            # QADFIX44 (cases 35.2 / 41.2): a story-like telling asked — the novels and life stories on the subject come first
+            # (on the subject by its title or subjects — not a summary's passing word, not a book only near it in meaning)
+            scored = sorted(((s + (topics.TITLE * 2 if (b.get("genre") or "").strip() in _STORY_FORMS44
+                                   and topics.match(topic_phrases, b["book_id"], topic_index)[1] else 0), r, b)
+                             for s, r, b in scored), key=lambda x: x[0], reverse=True)
         if prefs.get("subgenres") and not author_only:
             # QADFIX39 #6 (QAD 2026-11-14 case 41.2, medium): «ودي بروايه جاسوسيه فيها مطارده» → «رأفت الهجان»، then «أبي شي عربي غير رأفت
             # الهجان» → two chase novels that are no spy novels («رجل تتعقبه الغربان»)، not said: a subject carried from an earlier message
@@ -9281,12 +12413,28 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
             _now39 = any(f & _said_in([_own39]) for p in topic_phrases for f in topics.content_words(p))
             # (replay: with «المغامرة» shown the turn before, one Arabic spy novel was left — it still comes first). Only when no book of
             # the kind carries the subject too: then those come first by the subject search, as before
-            if (any(s > 0 and _sg39(b) for s, r, b in scored) and not _now39
+            # QADFIX49 (QAD 2026-11-24 case 6.1, grave): «ابغى رعب نفسي مو دموي، شي يلعب بالعقل» — a kind of story said in this very
+            # message (horror, thriller, science fiction …) comes first too when none of its books carries the subject said beside it
+            # (the subject then only describes the kind: «يلعب بالعقل»); never «nothing» while the kind is in stock
+            _kn49 = (kind_families37(latest.get("subgenres") or []) & kind_families37(prefs.get("subgenres") or []) & _STORY_KINDS49
+                     if _own39 == user_messages[-1] else set())
+            if (any(s > 0 and _sg39(b) for s, r, b in scored) and (not _now39 or _kn49)
                     and not any(s > 0 and _sg39(b) and b["book_id"] in topic_ids for s, r, b in scored)):
                 _top39 = max([x[0] for x in scored] + [1])
                 scored = ([(s + _top39, r, b) for s, r, b in scored if s > 0 and _sg39(b)]
                           + [x for x in scored if not (x[0] > 0 and _sg39(x[2]))])
                 it["kind_first39"] = True
+            elif (_kn49 and all(atmosphere50(p) for p in topic_phrases)
+                  and sum(1 for s, r, b in scored if s > 0 and _sg39(b)) >= 2):
+                # QADFIX50 (QAD 2026-11-25 case 1.1, medium): «رواية رعب قوطي، قصر قديم وجو كئيب وضباب» → one book (the one whose summary
+                # says «قصر قديم»): the setting and the weather said beside a kind of story only describe it — the kind's books, those on
+                # the setting first, never the setting as a filter
+                _top39 = max([x[0] for x in scored] + [1])
+                _k50 = [x for x in scored if x[0] > 0 and _sg39(x[2])]
+                _k50 = [x for x in _k50 if x[2]["book_id"] in topic_ids] + [x for x in _k50 if x[2]["book_id"] not in topic_ids]
+                _ki50 = {id(x) for x in _k50}
+                scored = [(s + _top39, r, b) for s, r, b in _k50] + [x for x in scored if id(x) not in _ki50]
+                it["kind_first39"] = it["atmosphere50"] = True
         for s, r, b in scored[:6]:   # what the visitor may actually be shown
             if b["book_id"] not in topic_ids:
                 continue
@@ -9331,19 +12479,25 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     # «القاهرة» in a title outscored both words in a summary, and «ستيني» (a man of sixty) counted as the decade. A book whose own text
     # names the decade (and the other subjects, e.g. the place) comes first
     _dec29 = None
+    _decs51 = []
     if not (author_only or similar_author or publisher_name or it["mentioned_titles"]):
         _dec29 = (it.get("decade_setting27") or [None])[0]
+        if _dec29 and (it.get("decade_setting27") or [None, None])[1]:
+            _decs51 = list(range(_dec29, it["decade_setting27"][1] + 1, 10))
         if not _dec29:
             for _u29 in list(unsupported) + list(topic_phrases):
                 _d29 = decade_said(_u29)
                 if _d29:
                     _dec29 = _d29[0]
+                    _decs51 = list(range(_d29[0], _d29[1] + 1, 10))
                     break
     if _dec29:
         _oth29 = [p for p in topic_phrases if not decade_said(p)]
         _gen29 = set(prefs.get("genres") or ())
+        _decs51 = _decs51 or [_dec29]
         def _fit29(b):
-            return decade_fit29(b, _dec29) and (not _oth29 or bool(topics.match(_oth29, b["book_id"], topic_index)[0]))
+            # (QADFIX51: decades said together — «في الستينات أو السبعينات» — any of them)
+            return any(decade_fit29(b, _d51) for _d51 in _decs51) and (not _oth29 or bool(topics.match(_oth29, b["book_id"], topic_index)[0]))
         _have29 = {b["book_id"] for _, _, b in scored}
         _add29 = [b for b in pool_before if b["book_id"] not in _have29 and is_available(b) and all(h(b) for h in hard)
                   and (not _gen29 or (b.get("genre") or "").strip() in _gen29) and _fit29(b)]
@@ -9471,7 +12625,8 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     # «أقدمها تاريخًا»، «أرخصها»، «أقصر شوي» — the order the visitor wants is read by the model in any wording; the word
     # lists below stay only as a second reader
     _model_order = it.get("order_by")
-    if not _short and _model_order == "shortest":
+    if not _short and _model_order == "shortest" and not (chat_rules.shorter_than_number54(_last_msg) and pages_max):
+        # (QADFIX54 case 38.2: «أقصر من ١٥٠ صفحة؟» is the page limit, not an order)
         _short = "shorter" if last_batch and len(normalize(_last_msg).split()) <= 4 else "shortest"
     if _model_order == "cheapest":
         cheapest = True
@@ -9534,6 +12689,13 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         _top33 = max([x[0] for x in scored] + [1])
         scored = sorted(((_top33 + 1 + (_wy33[b["book_id"]] - 1800) / 1000, r, b) if _wy33.get(b["book_id"]) else (s, r, b)
                          for s, r, b in scored), key=lambda x: (-x[0], x[2]["book_id"]))
+    elif it.get("pub_newest43") and not (cheapest or _short):
+        # QADFIX43 (case 23.1): the publisher's newest editions first, each with the year of our edition
+        _top43 = max([x[0] for x in scored] + [1])
+        scored = sorted(((_top43 + 1 + (edition_year(b) - 1800) / 1000 if edition_year(b) else s,
+                          ([f"طبعته صدرت سنة {edition_year(b)}" if language != "en" else f"this edition came out in {edition_year(b)}"]
+                           if edition_year(b) else []) + r, b) for s, r, b in scored),
+                        key=lambda x: (-x[0], x[2]["book_id"]))
     elif (((pub_years and not pub_missing and re.search(r"(?:^| )(?:احدث|الاحدث|اخر كتاب|اخر الكتب|اخر الروايات|اخر ما)|latest|newest|most recent",
                                                          normalize(_last_msg))) or _model_order == "newest")
             and not (cheapest or _short) and not _like_pre):
@@ -9600,6 +12762,14 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     # taken among the books just shown, in the editions shown (the model reads it: about_shown), not over the whole stock
     # and not in another edition of one of them («Great Expectations» in Arabic, 720 pages)
     _shown_only = bool(it.get("about_shown")) and bool(last_batch) and bool(cheapest or _short or _oldest)
+    if (_shown_only and _short == "shortest" and not cheapest and len(user_messages) >= 2 and (pages_max or pages_min)
+            and chat_rules.longest_asked(user_messages[-2]) and len(normalize(_last_msg).split()) <= 5):
+        # QADFIX57 (QAD 2026-12-02 case 4.2, medium; QADFIX56 3.3's family): «وش أطول رواية فانتازيا… ما توصل أربعمية ورقة» → 358 / 344, then
+        # «طيب وأقصرها؟» → 344 «of the two shown», while 128–320 fantasy is in stock: the books shown were the LONGEST within the bound, so the
+        # opposite end is taken over every book the request allows (as longest_all56 does for the longest), not among them
+        _shown_only = False
+        it["about_shown"] = False
+        it["shortest_all57"] = True
     # QADFIX23 (QAD 2026-10-28, case 23.2): «أبي فائزة ثانية بس أقصر» asks for ANOTHER book, shorter — a new search with the same
     # wishes, not «which of the shown ones is the shortest»
     if _shown_only and re.search(r"(?:^| )(?:ثاني|ثانيه|ثانيه|ثانية|غيرها|غيره|اخري|اخرى|ثانيين|another|other|different|new one)(?: |$)",
@@ -9617,6 +12787,11 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     # novels asks over ALL his books in stock («الكرنك» 116), not among the three shown («قشتمر» 150)
     if _shown_only and it.get("absolute29"):
         _shown_only = False   # QADFIX29 #2: «… عندكم أصلاً» is over the whole stock
+    if (_shown_only and cheapest and len(user_messages) >= 2 and price_max
+            and chat_rules.price_wish(user_messages)[0] != chat_rules.price_wish(user_messages[:-1])[0]):
+        # QADFIX53 (QAD 2026-11-28 case 49.2, replay; fresh «وأغلى شي بحدود خمسين؟»): a new budget said with «أغلى / أرخص» is an order
+        # over the stock within the new figure, never among the cheaper books shown under the old one
+        _shown_only = False
     if _shown_only and _AUTHOR_WIDE.search(" " + " ".join(normalize(re.sub(r"[؟?!.,،]", " ", user_messages[-1])).split()) + " "):
         _shown_only = False
     # QADFIX33 #4 (QAD 2026-11-10 case 49.2, grave; regressed after QADFIX31/32, 11-08 1.3 class): «وش أرخص ديوان شعر عندكم؟» → «وأغلى
@@ -9630,6 +12805,20 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
             or re.search(r"(?:^| )[وفب]?(?:ال)?(?:كتاب|كتب|روايه|روايات|ديوان|دواوين|قصه|قصص|مجموعه|سيره|مسرحيه|book|novel|collection)(?: |$)",
                          " ".join(normalize(re.sub(r"[؟?!.,،]", " ", user_messages[-1])).split()))):
         it["stock_order33"] = _stock33
+        _shown_only = False
+    if prefs.get("awards") and (_short or _longest27) and all_winners51(_last_msg):
+        # QADFIX51 (QAD 2026-11-26 cases 4.2–4.3, medium; the QADFIX50 10.3 family): «كم كتاب أخذ هوغو أو نيبولا» → «١٧ كتابًا…» → «وش
+        # أقصرهم؟» → «الأقصر بين الكتابين» → «اقصد من كل الفايزين مو بس هذولي» → «ما عندي أعداد صفحات كل الكتب»: «من كل الفايزين / كلهم /
+        # مو بس هذولي» is the shortest over every book of the prize(s) in stock — with «أو» the two prizes together
+        it["prize_all51"] = True
+        _shown_only = False
+        if _short == "shorter":
+            _short = "shortest"
+    if _shown_only and prefs.get("awards") and counted_more50(messages, last_batch):
+        # QADFIX50 (QAD 2026-11-25 case 10.3, grave; the QADFIX49 27.1 family): «عندنا ١٢ كتابًا فاز بالبوكر… منها «الخائن» و«حياة باي»» →
+        # «أقصر وحدة فيهم؟» → «الخائن» 360 «the shorter of the two» while «أمستردام» is 240: after a reply that counted more of the prize's
+        # books than it showed, «فيهم» is all of them — the order is over every one of the prize's books in stock
+        it["prize_all50"] = True
         _shown_only = False
     it["shown_only33"] = _shown_only
     if _shown_only:
@@ -9694,17 +12883,21 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
             _gk = [x for x in _base if x[2].get("genre") in prefs["genres"]]
             if _gk:
                 _base = _gk
-        if author_only and (last_batch or prefs.get("genres")):
+        if author_only and (last_batch or prefs.get("genres")) and not (it.get("short_author53") and not prefs.get("genres")):
+            # (QADFIX53 case 23.2: «أقصر وحدة لها» after «كتب للكاتبة …» with no kind asked is over every book of hers, not her novels only)
             _lg0 = set(prefs.get("genres") or ()) or {all_books[i].get("genre") for i in last_batch if i in all_books}
             if _lg0 and (len(_lg0) == 1 or prefs.get("genres")) and None not in _lg0:
                 # «روايات إليف شافاك» → «وش أقصر وحدة؟»: the shortest of the kind shown (her novels), not her essay
                 _base = [x for x in _base if x[2].get("genre") in _lg0] or _base
-        if not author_only and last_batch:
+        if not author_only and last_batch and not cheapest:   # (QADFIX53 49.2: a price order is never narrowed to the shown author)
             # «وش أقصر وحدة؟» after a list of one author's novels: the shortest of HER books, not a Darwish
             # booklet beside them (QAD 2026-10-15, case 20.2)
             _sa = [author_flow.display(all_books[i].get("author")) for i in last_batch if i in all_books]
             _main = max(set(_sa), key=_sa.count) if _sa else None
-            if _main and _sa.count(_main) * 3 >= len(_sa) * 2:
+            # QADFIX53 (QAD 2026-11-28 cases 49.2 and 20.2): «طيب وأغلى شي ممكن بحدود ٥٠؟» after ONE book by Pushkin → «the dearest is
+            # Pushkin's 11.99»; «أقصر شوي … حول ٨٠٠» after «الدون الهادئ» → Sholokhov's books only: one book shown is no list of one
+            # author's books — the order is over the request, the author's own only after two or more of his were shown
+            if _main and _sa.count(_main) >= 2 and _sa.count(_main) * 3 >= len(_sa) * 2:
                 _same = [x for x in _base if author_flow.display(x[2].get("author")) == _main]
                 if not _same:
                     _same = [(1, [], b) for b in all_books.values() if is_available(b)
@@ -9720,15 +12913,26 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         if edition:
             # QADFIX34 #11 (QAD 2026-11-11 case 4.3, minor; replay): «وأرخص واحد منها بالإنجليزي؟» after the cheapest and dearest science
             # fiction → «النمل» (Arabic) with «كتب facts نسخها بهذه اللغة»: the order over the stock keeps the copy language asked
+            _ol54 = set(prefs.get("original_languages") or (it.get("prefs") or {}).get("original_languages") or ()) - {edition}
             _ed34 = [x for x in _base if ((x[2].get("language") or "ar").strip() or "ar") == edition]
+            _ed34 = [x for x in _ed34 if not _ol54 or ((x[2].get("original_language") or x[2].get("language") or "ar").strip() or "ar") in _ol54]
             if not _ed34:
                 _ed34 = [(1, [], b) for b in pool_before if is_available(b) and all(h(b) for h in hard)
                          and ((b.get("language") or "ar").strip() or "ar") == edition
                          and (not prefs.get("genres") or b.get("genre") in prefs["genres"])
+                         # QADFIX54 (replay of case 40.2): the original language asked holds too («Russian classics in English» → never
+                         # «We should all be feminists» as the shortest)
+                         and (not _ol54 or ((b.get("original_language") or b.get("language") or "ar").strip() or "ar") in _ol54)
                          and (not prefs.get("subgenres") or matching_subgenres(b, prefs, card=cards.get(b["book_id"])))]
             if _ed34:
                 _base = _ed34
-        if language == "en" and not edition:
+        if language == "en" and not edition and (prefs.get("awards") or any_language49(user_messages[-2:])):
+            # QADFIX49 (QAD 2026-11-24 cases 27.1–27.2, medium): "Which of your books won the Pulitzer Prize for fiction, and which is
+            # shortest?" → The Nickel Boys (224), and again after "Counting the Arabic copies too" while «العجوز والبحر» (151) and «الأرض
+            # الطيبة» (205) are in stock: the shortest / longest / cheapest of a prize's winners, or with the other copies counted in, is over
+            # every copy; the reply says each copy's language
+            it["all_copies49"] = True
+        elif language == "en" and not edition and not it.get("lang_lifted52"):   # (QADFIX52: «doesn't have to be in English»)
             # an English-speaking visitor: the shortest of the copies in English when there are any (QAD 2026-10-15, case 47.2)
             _en = [x for x in _base if (x[2].get("language") or "ar") == "en" and _val(x[2])]
             if _en:
@@ -9772,6 +12976,23 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                 _gk28 = _gk28 + [x for x in _gw28 if x[2]["page_count"] < _lim28][:6]
             if any(_val(x[2]) and _val(x[2]) < _lim28 for x in _gk28):
                 _base = _gk28
+        if _short in ("shorter", "shortest") and not cheapest and not _shown_only and chat_rules.his_shorter57(_last_msg):
+            # QADFIX57 (QAD 2026-12-02 case 1.2, medium): «طيب وله شي أقصر من ثورة الأرض؟ خمسمية صفحة كثير علي» → «سنة موت ريكاردو ريس» 445 while
+            # «قابيل» 159, «مسيرة الفيل» 192 and «انقطاعات الموت» 238 are in stock: «له … أقصر من X» asks the author's books shorter than X,
+            # the shortest first (not the nearest below X)
+            _anc57 = [b for b in _title_said46(_last_msg, all_books) if b.get("page_count") and (b.get("author") or "").strip()]
+            if _anc57:
+                _a57 = _anc57[0]
+                _au57 = author_flow.display(_a57.get("author"))
+                _hb57 = [(1, [], b) for b in all_books.values() if is_available(b) and b["book_id"] != _a57["book_id"] and b.get("page_count")
+                         and b["page_count"] < _a57["page_count"] and author_flow.display(b.get("author")) == _au57]
+                if language != "en" and not edition:
+                    _hb57 = [x for x in _hb57 if ((x[2].get("language") or "ar").strip() or "ar") == "ar"] or _hb57
+                if _hb57:
+                    _base, _short = _hb57, "shortest"
+                    it["shorter_than57"] = _a57["book_id"]
+                    if it.get("intent") in ("compare", "about_book", "clarify"):
+                        it["intent"] = "recommend"
         _have = [x for x in _base if _val(x[2])]
         if _short == "shorter" and not cheapest:
             # QADFIX14 م3 (QAD 2026-10-23, case 16.2): «وفيه أقصر منها بس رواية عربية مو مترجمة؟» — «shorter» is measured against
@@ -9811,13 +13032,36 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                              and b["page_count"] < _lim and b.get("genre") in _lg]
                 if not _less:
                     shorter_none = _lim
+            if _less and _lim and language != "en" and not edition and not it.get("copy_language") and not cheapest:
+                # QADFIX57 (QAD 2026-12-02 case 34.3, medium; QADFIX28 13.2's family): «أقصر» after Arabic thrillers → Sharp Objects / The Girl on
+                # the Train (English) while Arabic thrillers of 200 / 264 / 265 pages are in stock: a visitor writing in Arabic who named no
+                # language gets the shorter Arabic copies that fit the wish (from every book that scored), the English ones only when fewer
+                # than two Arabic ones are there
+                _isar57 = lambda b: ((b.get("language") or "ar").strip() or "ar") == "ar"
+                _ar57 = [x for x in _less if _isar57(x[2])]
+                # (the kind asked — «تشويق، غموض» — even when the search eased it to rank only)
+                _sg57 = list(prefs.get("subgenres") or prefs.get("soft_subgenres") or (it.get("prefs") or {}).get("subgenres") or [])
+                if len(_ar57) < 2 and _sg57:
+                    _got57 = {x[2]["book_id"] for x in _ar57}
+                    _ar57 += [(1, [], b) for b in pool_before if is_available(b) and _isar57(b) and b.get("page_count") and b["page_count"] < _lim
+                              and b["book_id"] not in shown and b["book_id"] not in _got57 and all(h(b) for h in hard)
+                              and (not prefs.get("genres") or b.get("genre") in prefs["genres"])
+                              and bool(matching_subgenres(b, dict(prefs, subgenres=_sg57), card=cards.get(b["book_id"])))]
+                if len(_ar57) >= 2 and any(not _isar57(x[2]) for x in _less):
+                    _less = _ar57
+                    it["lang_first57"] = True
             _wm34 = [m for m in (pprefs.get("moods") or ()) if m in ("funny", "uplifting", "comforting", "warm")]
+            if "romantic" in (pprefs.get("moods") or ()):
+                _wm34.append("romantic")   # (QADFIX53 case 8.2: a love story asked stays one on «shorter» too)
             if _wm34 and _lim and not cheapest:
                 # QADFIX34 #5 (QAD 2026-11-11 case 12.2, medium; 11-09 16.2): «ابي رواية تضحكني» → «أقصر من كذا» → «الشاب» (48 pages) and
                 # «المموه», «ما أقدر أؤكد إن أيًّا منهما مرح», while «تربية النحل حسب صمويل بيكيت» (80 pages, funny) and «يوميات آدم وحواء»
                 # are in stock: the cheerful mood asked stays with «shorter» — the shorter books recorded so first, then from the stock of
                 # the kinds shown; only when none is shorter, the shorter ones as they are (and the reply says the mood is not confirmed)
                 def _mood34(b):
+                    if "romantic" in _wm34 and {strip_al(normalize(str(k))) for k in _json_list(b.get("keywords")) + _json_list(b.get("subgenres"))} & {
+                            strip_al(normalize(w)) for w in MOOD_SUBGENRES["romantic"]}:
+                        return True   # QADFIX53: a love story by its keywords / subgenres too («الليالي البيضاء»: «رومانسية»)
                     return any(_medium_or_better(cards.get(b["book_id"]), "moods", m) for m in _wm34)
                 _lm34 = [x for x in _less if _mood34(x[2])]
                 if not _lm34:
@@ -9843,6 +13087,14 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
             q7["nopages"] = [x[2]["title"] for x in _base if x[2]["book_id"] in topic_about_ids and not _val(x[2])][:2]
             _have = []
         _have.sort(key=lambda x: ((-_val(x[2]) if _dear30 else _val(x[2])), x[2]["book_id"]))   # QADFIX30 #1: highest price first
+        if (_short and not cheapest and pages_min and pages_max and pages_min < pages_max
+                and chat_rules._ABOUT53.search(" " + " ".join(chat_rules.num_canon(re.sub(r"[؟?!.،,]", " ", _last_msg)).split()) + " ")
+                or (_short and not cheapest and pages_min and pages_max and re.search(r"(?:^| )(?:حول|around)(?: |$)", " " + " ".join(normalize(_last_msg).split()) + " "))):
+            # QADFIX53 (QAD 2026-11-28 case 20.2, minor): «أقصر شوي بس تظل طويلة، حول ٨٠٠» → 640 / 645 pages first while «أولاد الناس» (759) and
+            # «مواعيد قرطبة» (763) are in stock: with «about N pages» said, the nearest to N first (the window itself as QADFIX51 read it)
+            _mid53 = (pages_min + pages_max) / 2.0
+            _have.sort(key=lambda x: (abs((_val(x[2]) or 0) - _mid53), x[2]["book_id"]))
+            it["near_pages53"] = int(_mid53)
         if _shown_only and not cheapest:
             # QADFIX24 (QAD 2026-10-30, case 2.2): «وش أقصر واحد فيهم؟» with one of the two shown having no page count — «أنا
             # عبوة ديناميت (510) أقصر واحد» was said; the reply gives the known count and says the other's is not recorded
@@ -9859,11 +13111,68 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     # allows (the page limit said earlier stays), like «الأقصر»; one copy per work
     if _longest27 == "longest" and not order_by and not (cheapest or _short) and not similar_author:
         _lb27 = [b for b in pool if is_available(b) and (b.get("page_count") or 0) > 0]
-        if topic_phrases and (topic_ids | topic_about_ids):
+        if topic_phrases and not it.get("about_shown") and not author_only and not similar_author:
+            # QADFIX44 (QAD 2026-11-19 case 16.1, medium): «ودي بملحمة عائلية تمتد على أجيال، وكل ما طالت أحسن» → «آدا أو الوهج» (٦٧٨) and
+            # «أصابع لوليتا», said «not about family», while «شؤون عائلية» (٧١٢)، «ملحمة آل فورسايت» (٦٠٢)، «بيت الأرواح» (٥٩٠) are in stock:
+            # the longest are taken among the books ON the subject (title, subjects or summary; not the near-in-meaning ones), over all the
+            # stock the request allows; when three or more carry every subject word asked, those first
+            _sub44, _about47 = {}, {}
+            for b in {x["book_id"]: x for x in _lb27 + [y for y in pool_before if all(h(y) for h in hard)
+                                                          and (not prefs.get("genres") or y.get("genre") in prefs["genres"])]}.values():
+                if is_available(b) and (b.get("page_count") or 0) > 0:
+                    _s44, _a44, _m44 = topics.match(topic_phrases, b["book_id"], topic_index)
+                    if _a44 or _m44:
+                        _sub44[b["book_id"]] = (len(set(_a44) | set(_m44)), b)
+                        _about47[b["book_id"]] = list(_a44)
+            if _sub44:
+                _all44 = [b for n, b in _sub44.values() if n >= len(topic_phrases)]
+                _lb27 = _all44 if len(_all44) >= 3 else [b for n, b in _sub44.values()]
+                it["longest_topic44"] = len(_lb27)
+                if len(_all44) >= 3:
+                    # QADFIX47 (QAD 2026-11-22 case 12.1, medium; the QADFIX45 6.1 family): «وش اكبر رواية عندكم عن الصحراء والبدو؟ كل ما طالت
+                    # احسن» → «طعم الصحراء» 384 p. as the longest, while 1732 «بل في الصحراء» (664 p., the desert in its title) came only after «فيه
+                    # اطول منها؟». The books on every subject word stay first (QADFIX44); a longer book ABOUT one of the words (title / subjects,
+                    # not a mere mention) is named after them, as the longest on that word alone
+                    _mx47 = max(b["page_count"] for b in _all44)
+                    _part47 = sorted((b for n, b in _sub44.values() if n < len(topic_phrases) and _about47.get(b["book_id"])
+                                      and b["page_count"] > _mx47), key=lambda b: (-b["page_count"], b["book_id"]))
+                    if _part47:
+                        it["longer_partial47"] = (_part47[0]["book_id"], _about47[_part47[0]["book_id"]])
+        elif (_common45 or _common48) and not topic_phrases and not it.get("about_shown") and not author_only and not similar_author:
+            # QADFIX45 (QAD 2026-11-20 case 6.1, medium; the QADFIX44 16.1 family): «أطول رواية عندكم عن الحرب، كل ما كانت أضخم كان أحسن» →
+            # «الدون الهادئ» then «أطلس متململًا» (no war in it): «الحرب» is too common a word to be a searched subject, so the longest of
+            # all novels came. The longest about it are taken among the books whose title, subjects, kinds, summary or hook carry its
+            # words (every content word of the subject), over all the stock the request allows
+            _cw45 = [f for u in (_common45 or _common48) for f in topics.content_words(u)]
+            def _wf45(w):
+                out = {w, strip_al(w)}
+                if len(w) > 3 and w[0] in "وبلف":
+                    out |= {w[1:], strip_al(w[1:])}
+                return out
+            def _on45(b):
+                ws = set()
+                for k in ("title", "subjects", "subgenres", "summary", "hook", "keywords"):   # (QADFIX48: + the keywords, «حرب»)
+                    for w in normalize(re.sub(r"[^\w\s]", " ", str(b.get(k) or ""))).lower().split():
+                        ws |= _wf45(w)
+                return all(ws & set(f) for f in _cw45)
+            _sub45 = [b for b in {x["book_id"]: x for x in _lb27 + [y for y in pool_before if all(h(y) for h in hard)
+                                                                    and (not prefs.get("genres") or y.get("genre") in prefs["genres"])]}.values()
+                      if is_available(b) and (b.get("page_count") or 0) > 0 and _on45(b)]
+            if len(_sub45) >= 2:
+                _lb27 = _sub45
+                it["longest_topic44"] = len(_lb27)
+                it["longest_common45"] = list(_common45 or _common48)
+        if topic_phrases and (topic_ids | topic_about_ids) and not it.get("longest_topic44"):
             _lb27 = [b for b in _lb27 if b["book_id"] in (topic_ids | topic_about_ids)] or _lb27
+        # QADFIX56 (QAD 2026-12-01 case 3.3, medium): «طيب أطولها تحت الثلاث مية؟» → 240 of the two shown, while 291 / 286 / 248 horror are in
+        # stock: a page limit said in the same message is a new search — the longest within it is taken over every book the request allows
+        _lim56 = bool((pages_max or pages_min) and chat_rules.bound_said56(_last_msg))
+        if _lim56 and it.get("about_shown") and last_batch:
+            it["longest_all56"] = True
         if it.get("about_shown") and last_batch and not it.get("stock_order33"):   # QADFIX33 #4: «وأطول واحد؟» after «أقصر رواية»
-            _lb27 = [all_books[i] for i in last_batch if i in all_books and is_available(all_books[i])
-                     and (all_books[i].get("page_count") or 0) > 0] or _lb27
+            if not _lim56:
+                _lb27 = [all_books[i] for i in last_batch if i in all_books and is_available(all_books[i])
+                         and (all_books[i].get("page_count") or 0) > 0] or _lb27
         _lb27.sort(key=lambda b: (-b["page_count"], b["book_id"]))
         _seen27, _ol27 = set(), []
         for b in _lb27:
@@ -9873,15 +13182,39 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                 _ol27.append(b)
         if _ol27:
             order_by, order_first, order_list = "longest", _ol27[0], _ol27[:4]
+            if it.get("longest_common45") or it.get("longest_topic44"):
+                # QADFIX48 (replay of case 4.1): the longest found on the subject over the whole stock («الدون الهادئ»، «War and Peace») were
+                # dropped after the answer for a subgenre their record does not carry («حرب»): they are the answer to the order asked
+                it["longest_ids48"] = [b["book_id"] for b in _ol27[:6]]
             scored = [(1000 - n, [(f"{b['page_count']} pages" if language == "en" else f"عدد صفحاته {fmt_num(b['page_count'])}")], b)
                       for n, b in enumerate(_ol27[:6])]
+            if it.get("longer_partial47") and it["longer_partial47"][0] in all_books:
+                _lp47 = all_books[it["longer_partial47"][0]]   # QADFIX47 (case 12.1): after them, the longest on one subject word
+                scored.append((1000 - 6, [(f"{_lp47['page_count']} pages" if language == "en" else f"عدد صفحاته {fmt_num(_lp47['page_count'])}")], _lp47))
             if it.get("intent") in ("clarify", "smalltalk", "about_book"):
                 it["intent"] = "recommend"
             it["longest27"] = [b["book_id"] for b in _ol27[:4]]
     # QADFIX5 #17 (QAD 2026-10-17, case 9.1): when hardly any Arabic copy fits the wish (a romance for a 14-year-old),
     # the English copies that do fit are not pushed below unrelated Arabic books; the reply says they are in English
-    _ar_fit = sum(1 for _s, _r, b in scored if _s > 0 and (b.get("language") or "ar") != "en")
-    _en_fit = sum(1 for _s, _r, b in scored if _s > 0 and (b.get("language") or "ar") == "en")
+    # QADFIX49 (QAD 2026-11-24 case 17.1, medium): «بنت اختي ١٥ سنة تبي رواية رومانسية نظيفة» → a comedy comic and a war novel («ما أقدر أؤكد
+    # إنها رومانسية») while «Everything, Everything»، «Anna and the French Kiss»، «The Sun Is Also a Star» (young readers' shelf, keywords
+    # "Romance") were 38th and 44th among 51 books of one score: a kind of story wished (as a kind, or as the romantic mood) puts the books
+    # whose own record shows it (subgenres, keywords, title) first, and only those count as fitting when the Arabic copies are counted
+    _kf49 = ((kind_families37(list(prefs.get("subgenres") or []) + list(prefs.get("soft_subgenres") or [])) & _STORY_KINDS49)
+             | ({"romance"} if "romantic" in (pprefs.get("moods") or ()) else set()))
+    def _kfit49(b):
+        return any((_YOUNG_KIND33_REC.get(f) or _KIND_FAMILIES37[f][1]).search(_rec_text33(b.get(k)))
+                   for k in ("subgenres", "keywords", "title") for f in _kf49)
+    if _kf49 and not author_only and not order_by and not it["mentioned_titles"]:
+        _kh49 = [x for x in scored if x[0] > 0 and _kfit49(x[2])]
+        if _kh49 and len(_kh49) < len([x for x in scored if x[0] > 0]):
+            _kt49 = max([x[0] for x in scored] + [0]) + 1
+            _ki49 = {id(x) for x in _kh49}
+            scored = [(s + _kt49, r, b) for s, r, b in _kh49] + [x for x in scored if id(x) not in _ki49]
+            it["kind_record49"] = [x[2]["book_id"] for x in _kh49[:6]]
+    _fit49 = (lambda b: _kfit49(b)) if it.get("kind_record49") else (lambda b: True)
+    _ar_fit = sum(1 for _s, _r, b in scored if _s > 0 and (b.get("language") or "ar") != "en" and _fit49(b))
+    _en_fit = sum(1 for _s, _r, b in scored if _s > 0 and (b.get("language") or "ar") == "en" and _fit49(b))
     if language != "en" and not edition and not order_by and _ar_fit < 2 and _en_fit:
         guidance_extra_en = True
     else:
@@ -10095,6 +13428,11 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         _fid31 = {x[2]["book_id"] for x in _fit31}
         scored = _fit31 + [x for x in scored if x[2]["book_id"] not in _fid31]
         ya_unknown30 = []
+    if it.get("kind_record49"):
+        # QADFIX49 (case 17.1): after the young readers' shelf order, the books whose record shows the kind wished come first again
+        _kh49 = [x for x in scored if x[0] > 0 and _kfit49(x[2])]
+        _ki49 = {id(x) for x in _kh49}
+        scored = _kh49 + [x for x in scored if id(x) not in _ki49]
     if it.get("refused_ids30") and not prefs.get("genres") and not author_only and not order_by:
         # QADFIX30 #4 (QAD 2026-11-07 case 45.1): «كتاب عن بناء العادات بس مو العادات الذرية لأني قريته» — a book of the same kind as the
         # one he read (تطوير ذاتي) comes before novels whose summary only names «العادات» (customs)
@@ -10118,15 +13456,39 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
             # (QADFIX35, case 7.1: a parent reader's parenting books count as on the subject — «200 خطوة نحو التربية برفق» had gone below
             # the books on the word «التواصل»)
             _on = ((lambda b: b["book_id"] in topic_ids or b["book_id"] in topic_about_ids or b["book_id"] in _parkeep35)
-                   if topic_phrases and not it.get("kind_first39") else (lambda b: True))   # (QADFIX39 #6: the kind asked comes first)
+                   if topic_phrases and not it.get("kind_first39")
+                   else _kfit49 if it.get("kind_record49") else (lambda b: True))   # (QADFIX39 #6: the kind asked comes first; QADFIX49)
             scored = ([x for x in scored if not _is_en(x[2]) and _on(x[2])] + [x for x in scored if _is_en(x[2]) and _on(x[2])]
                       + [x for x in scored if not _is_en(x[2]) and not _on(x[2])] + [x for x in scored if _is_en(x[2]) and not _on(x[2])])
             if topic_phrases and topic_about_ids and not it.get("kind_first39"):
                 # QADFIX39 #5 (QAD 2026-11-14 case 26.1): «The Arabian Horse» (the subject in its title) fell behind Arabic copies whose summary
                 # only mentions horses in passing: a copy about the subject (title / its subjects) comes before one that only mentions it
                 _ab39 = lambda b: b["book_id"] in topic_about_ids or b["book_id"] in _parkeep35
+                if len(topic_phrases) >= 3:
+                    # QADFIX50 (INBOX1124): with three subjects or more, a book whose summary carries two of them («يريفان»: the war and
+                    # its survivors) stands with the books about one of them
+                    def _ab39(b, _o=_ab39):
+                        _m50 = topics.match(topic_phrases, b["book_id"], topic_index)
+                        return _o(b) or len(set(_m50[1]) | set(_m50[2])) >= 2
                 scored = ([x for x in scored if _on(x[2]) and _ab39(x[2])] + [x for x in scored if _on(x[2]) and not _ab39(x[2])]
                           + [x for x in scored if not _on(x[2])])
+    if (topic_phrases and _uncut40 and set(_uncut40) != set(topic_phrases) and not it.get("kind_first39") and not order_by
+            and not author_only):
+        # QADFIX40 (QAD 2026-11-15 case 5.1, medium; 11-14 46.2 family): «عندكم شي عن الخيل العربية الأصيلة؟» — no book has the three
+        # words, the subject was cut to «الخيل», and «The Arabian Horse» (English; «الحصان العربي» in its summary, the horse in its title)
+        # fell out of facts behind three editions of «فروسية» and novels that mention horses: «ما لقيت … الخيل العربية تحديدًا» was said.
+        # Among the books on the subject, those that carry the most of the words asked (two at least) come first, whatever their language
+        _on40 = lambda b: b["book_id"] in topic_ids or b["book_id"] in topic_about_ids
+        _wf40 = {x[2]["book_id"]: max((topics.words_found40(p, x[2]["book_id"], topic_index) for p in _uncut40), default=0)
+                 for x in scored if _on40(x[2])}
+        _best40 = max(_wf40.values(), default=0)
+        if _best40 >= 2:
+            # (the subject in the title before one in the subjects or summary: «The Arabian Horse» before a knight-poet's life)
+            _top40 = sorted([x for x in scored if _wf40.get(x[2]["book_id"]) == _best40],
+                            key=lambda x: -topics.match(topic_phrases, x[2]["book_id"], topic_index)[0])[:3]
+            _tid40 = {x[2]["book_id"] for x in _top40}
+            scored = _top40 + [x for x in scored if x[2]["book_id"] not in _tid40]
+            it["most_words40"] = sorted(_tid40)
     if (reader_age is not None and 10 <= reader_age <= 13 and pprefs.get("audience") == "children" and topic_phrases
             and (topic_ids or topic_about_ids) and not author_only and not order_by):
         # DECIDE1115 (Ibrahim 2026-11-15 «موافق عالتوصيات» on QADFIX39 (c) «ب»; QAD 2026-11-14 cases 12.1–12.3): a boy of 12 «يحب كل شي عن
@@ -10141,6 +13503,20 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
             _ids1115 = {x[2]["book_id"] for x in _on_s}
             scored = _on_s + [x for x in scored if x[2]["book_id"] not in _ids1115]
             it["age_first1115"] = [x[2]["book_id"] for x in _on_s if age_fit(x[2], reader_age) > 0]
+    if (reader_age is not None and reader_age <= 12 and pprefs.get("audience") == "children" and topic_phrases and topic_about_ids
+            and not author_only and not order_by):
+        # DECIDE1118 (Ibrahim «نعم» 2026-11-18 on QADFIX41 (c); QAD 2026-11-16 case 14.2): «حفيدي يموت في القطارات» → «هو توه مكمل خمس سنين»
+        # → a flap book and a space book, while «جيم الزر وسائق القطار» (6+, the book on trains) was first in facts: when no book on the
+        # very subject has a recorded age that covers the child, the one whose youngest age is one year above his comes first, its age said
+        _ab18 = [x for x in scored if x[0] > 0 and x[2]["book_id"] in topic_about_ids and is_available(x[2])]
+        _cov18 = [x for x in _ab18 if x[2].get("age_min") is not None and x[2]["age_min"] <= reader_age
+                  and (x[2].get("age_max") is None or reader_age <= x[2]["age_max"] + 1)]
+        _up18 = [x for x in _ab18 if x[2].get("age_min") == reader_age + 1]
+        if _up18 and not _cov18:
+            _u18 = _up18[0]
+            _top18 = max([x[0] for x in scored] + [1])
+            scored = [(_top18 + 1, _u18[1], _u18[2])] + [x for x in scored if x[2]["book_id"] != _u18[2]["book_id"]]
+            it["age_up1118"] = [_u18[2]["book_id"], _u18[2]["age_min"], reader_age]
     if young_fit33:
         # QADFIX33 #1 / #2 (cases 5.1, 25.1): after the subject search, the other paths and the language order, the young-shelf books
         # of the kind wished come first again — those on the subject asked («تنين» in «التنين الأبيض») before the others — so an adult
@@ -10166,11 +13542,55 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                     if (b.get("goodreads_ratings_count") or 0) >= chat_rules.RATING_MIN_COUNT else None)
         scored = ([x for x in sorted((x for x in scored if _gr(x[2]) is not None), key=lambda x: -_gr(x[2]))]
                   + [x for x in scored if _gr(x[2]) is None])
+    if author_only and chat_rules.famous_asked48(user_messages[-1]) and not order_by:
+        # QADFIX48 (case 20.2): «وش اشهر رواية له؟» — his books most read on Goodreads (ratings count, 5 or more) first; the guidance has
+        # the model answer which is best known from general knowledge (rule 2), never «ما أقدر أحدد»
+        _pop48 = lambda b: int(b.get("goodreads_ratings_count") or 0) if (b.get("goodreads_ratings_count") or 0) >= chat_rules.RATING_MIN_COUNT else -1
+        # (an author's books may all score 0 when nothing else was asked: they are his books all the same)
+        _ps48 = sorted((x for x in scored if _pop48(x[2]) >= 0 and x[2].get("author") in (author_names or ())), key=lambda x: -_pop48(x[2]))
+        if _ps48:
+            _top48 = max([x[0] for x in scored] + [0]) + 1
+            scored = ([(_top48 + 0.001 * (len(_ps48) - n), r, b) for n, (s, r, b) in enumerate(_ps48)]
+                      + [x for x in scored if x not in _ps48])
+            it["famous48"] = [x[2]["book_id"] for x in _ps48[:4]]
+        else:
+            # QADFIX49 (QAD 2026-11-24 case 10.1, minor; QADFIX48 20.2 returned): «وش اشهر شي كتبه غازي القصيبي؟» → «ما عندي ترتيب موثّق»: none
+            # of his books has a Goodreads ratings count here — the best known is still answered from general knowledge (rule 2)
+            it["famous_none49"] = True
     if it.get("standalone39") and not author_only:
         # QADFIX39 #3 (cases 9.2–9.3): "something standalone?" — among the books that fit, those with no series recorded first
         # (DECIDE1115, QADFIX39 (b) «ب»: also a book whose summary says it is one of a series, series fields empty)
         _ser39 = in_series1115
         scored = [x for x in scored if not (x[0] > 0 and _ser39(x[2]))] + [x for x in scored if x[0] > 0 and _ser39(x[2])]
+    if not author_only and not similar_author and chat_rules.very_short55(user_messages[-1]):
+        # QADFIX55 (QAD 2026-11-30 case 45.1, grave): «قصص قصيرة جدًا، القصة صفحة أو صفحتين» — the collections whose own record says their
+        # stories are very short («القصة الومضة»، «نصوص قصيرة جدًا») come first among the books that fit, then the others in their order
+        _vs55 = [x for x in scored if x[0] > 0 and chat_rules.very_short_record55(x[2])]
+        if not _vs55:
+            _vs55 = [(1, ["very short stories, as you asked" if language == "en" else "قصص قصيرة جدًا كما طلبت"], b)
+                     for b in pool if is_available(b) and b["book_id"] not in shown and all(h(b) for h in hard)
+                     and (b.get("genre") or "").strip() in ("قصص قصيرة", "أدب", "رواية") and chat_rules.very_short_record55(b)]
+        if _vs55:
+            _vt55 = max([x[0] for x in scored] + [0]) + 1
+            _vi55 = {x[2]["book_id"] for x in _vs55}
+            scored = [(s + _vt55, r, b) for s, r, b in _vs55] + [x for x in scored if x[2]["book_id"] not in _vi55]
+            it["very_short55"] = sorted(_vi55)
+    _qrx49 = qualifier_rx49(prefs.get("subgenres") or [])
+    if _qrx49 and not author_only and not order_by:
+        # QADFIX49 (case 6.1): «رعب نفسي» answered by the kind («رعب») — among its books, those whose own record carries the qualifier
+        # («رعب_نفسي»، «إثارة نفسية»، keyword «نفس»، a summary's «نفسي») come first, in their order
+        _qh49 = [x for x in scored if x[0] > 0 and qualified_rec49(x[2], cards.get(x[2]["book_id"]), _qrx49)]
+        if _qh49 and topic_phrases and topic_ids:
+            # QADFIX50 (case 1.1): with a subject said beside the kind («رعب قوطي، قصر قديم»), the books on the subject stay first (the
+            # qualified ones among them first) — the subject's filter below would otherwise find none of them in the first six
+            _qh49 = ([x for x in _qh49 if x[2]["book_id"] in topic_ids]
+                     + [x for x in scored if x[0] > 0 and x[2]["book_id"] in topic_ids and x not in _qh49
+                        and matching_subgenres(x[2], prefs, card=cards.get(x[2]["book_id"]))]   # (of the kind asked only)
+                     + [x for x in _qh49 if x[2]["book_id"] not in topic_ids])
+        if _qh49:
+            _qt49 = max([x[0] for x in scored] + [0]) + 1
+            _qi49 = {id(x) for x in _qh49}
+            scored = [(s + _qt49, r, b) for s, r, b in _qh49] + [x for x in scored if id(x) not in _qi49]
     candidates = [] if similar_author else [(b, reason_text(r, language), "direct") for s, r, b in scored if s > 0][:6]
     if (candidates and prefs.get("awards") and not author_only
             and (it.get("list_all33") or it.get("newest_award33") or it.get("oldest_award35") or it.get("list_all_prev35"))):
@@ -10207,6 +13627,7 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                         and not it.get("kind_first39"))   # QADFIX39 #6: the kind asked first, the subject not a filter over it
     topic_nothing = False
     _q24_pre = None
+    _q24_before_strict = []
     def _fits_topic(i):
         """A book (also one shown earlier) about the subject, mentioning it (not as an event) or close in meaning."""
         if i in topic_ids or i in sem_ids:
@@ -10238,6 +13659,26 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         # the books shown earlier that fit the subject count too: «رواية تدور أحداثها في أكتوبر» right after
         # «الخريف» and «Drums of Autumn» were shown is not «nothing» (they come back as «shown» below)
         topic_nothing = not candidates and (_more_only or not any(_fits_topic(i) for i in shown[-4:]))
+        if (topic_nothing and not _more_only and prefs.get("adaptation") and not prefs.get("awards") and _q24_before_strict
+                and any(adaptation_ok(c[0], prefs) for c in _q24_before_strict)):
+            # QADFIX51 (QAD 2026-11-26 case 26.1, grave; the QADFIX25 49.1 family): a subject nobody's adapted book is about never hides the
+            # adapted books themselves — they are offered and the reply says none is about the subject («ولا كتابًا تحوّل» was false)
+            candidates = [c for c in _q24_before_strict if adaptation_ok(c[0], prefs)]
+            topic_nothing = False
+            q7["adapt_only51"] = list(topic_phrases)
+        if (topic_nothing and not _more_only and _q24_before_strict and not author_only
+                and pprefs.get("audience") not in ("children", "young_adult")
+                and (edition or price_max or prefs.get("subgenres") or prefs.get("awards")
+                     # QADFIX54 (case 49.1, the QADFIX25 2.1 family): the author's country and a woman author are concrete wishes too
+                     or (country and not country_missing) or any(women_wish(_tw54, _ttl35) for _tw54 in user_messages[-3:]))):
+            # QADFIX52 (QAD 2026-11-27 cases 35.3–35.4, grave; the QADFIX25 49.1 / QADFIX51 26.1 family): a subject with no book never empties
+            # the answer when the books keep a concrete wish beside the form — the copy language, the price, a kind of story, a prize: they are
+            # offered as what they are, and the reply first says none is about the subject («رواية عن أكتوبر» with nothing else said still
+            # gets «ما لقينا» and a question, Ibrahim 2026-10-13)
+            candidates = list(_q24_before_strict)
+            topic_nothing = False
+            q7["subject_kept52"] = list(topic_phrases)
+            it["subject_kept52"] = list(topic_phrases)
         # QADFIX24 (QAD 2026-10-30, case 46.1, grave): «بنت اختي ١٣ سنة تحب العلوم والتجارب» — «التجارب» is a side of the field
         # the child likes, named in the same message; no book about experiments is no reason to show nothing: the field's
         # books for her age are offered and the reply says none is about experiments in particular (non-fiction fields only:
@@ -10277,6 +13718,109 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
             q7["small_other1115"] = (list(topic_phrases), reader_age, [b["book_id"] for _w, b in _sm1115])
         if candidates and it["intent"] == "clarify":
             it["intent"] = "recommend"   # «ايش الكتب اللي تتكلم عن أكتوبر؟»: the books that do, not a question first
+    if topic_phrases and not author_only and not similar_author and not it["mentioned_titles"] and not order_by:
+        # QADFIX53 (QAD 2026-11-28 case 36.1, medium): «كتاب في فلسفة الأخلاق عند اليونان» → «هشاشة الخيرية» + Plato's Republic while Aristotle's
+        # «الأخلاق» (its summary: Greek life) is in stock: a book whose whole title is the subject's own word («فلسفة الأخلاق» → «الأخلاق»)
+        # within the kind asked is the first answer
+        _ts53 = []
+        _have_ts = {c[0]["book_id"] for c in candidates}
+        for _p in topic_phrases:
+            _core = [strip_al(w) for w in normalize(_p).split() if strip_al(w) not in {"فلسفه", "علم", "فن", "ادب", "تاريخ", "في", "عن", "حول"}]
+            if not _core or len(" ".join(_core)) < 4 or len(_core) == len(normalize(_p).split()):
+                continue
+            for b in all_books.values():
+                if (b["book_id"] not in {x["book_id"] for x in _ts53} and is_available(b) and all(h(b) for h in hard)
+                        and [strip_al(w) for w in chat_rules.title_key(b.get("title") or "").split()] == _core
+                        and (not prefs.get("genres") or (b.get("genre") or "").strip() in prefs["genres"])):
+                    _ts53.append(b)
+        if _ts53:
+            _why53 = [f"its title is the subject itself" if language == "en" else "عنوانه هو الموضوع نفسه"]
+            candidates = ([next((c for c in candidates if c[0]["book_id"] == b["book_id"]), None) or (b, reason_text(_why53, language), "direct")
+                           for b in _ts53[:2]] + [c for c in candidates if c[0]["book_id"] not in {b["book_id"] for b in _ts53[:2]}])
+            topic_nothing = False
+            it["title_subject53"] = [b["book_id"] for b in _ts53[:2]]
+    _sch52 = [p for p in topic_phrases if school_frame52(p)]
+    if (_sch52 and not author_only and not similar_author and not it["mentioned_titles"] and not order_by
+            and (pprefs.get("audience") in ("children", "young_adult") or (reader_age is not None and reader_age <= 17))):
+        # QADFIX52 (case 3.1, grave): school life for a reader of school age → the young readers' and children's shelves' books whose own
+        # record speaks of school come first (her age, the content checks, the refusals, the copy language and the price hold); an adult
+        # novel only after them
+        _avoid52 = tuple(sorted(pprefs.get("avoid") or ()))
+        _cand52 = {c[0]["book_id"] for c in candidates}
+        _sy52 = []
+        # QADFIX53 (replay of QADFIX51 36.2): «تبي شي رومانسي او عن المدرسة» for a girl who reads manga — the young novels came and the code
+        # then dropped both cards (manga asked): a kind asked other than the young shelves' stories holds here too
+        _wk53 = set((it.get("prefs") or {}).get("genres") or ()) - CHILD_GENRES - {"رواية", "قصص قصيرة"}   # (the kind the interpreter read)
+        for b in sorted(all_books.values(), key=lambda b: b["book_id"]):
+            _c52 = cards.get(b["book_id"])
+            _ya52 = ya_shelf36(b, _c52)
+            if (b["book_id"] in shown or not is_available(b) or not b.get("active", 1)
+                    or not (_ya52 or (kid_shelf32(b, _c52) and (reader_age is None or age_covers32(b, reader_age))))
+                    or (edition and ((b.get("language") or "ar").strip() or "ar") != edition)
+                    or (price_max and not (b.get("price") and 0 < b["price"] <= price_max))
+                    or not age_allowed(_c52, "young_adult" if _ya52 or (reader_age or 12) >= 12 else "children", _avoid52, b, reader_age)
+                    or (reader_age is not None and age_fit(b, reader_age) < 0) or avoided_in_text33(b, _avoid52)
+                    or not refusals_ok(b, _c52, prefs, exclusions) or not school_story53(b)
+                    or (_wk53 and (b.get("genre") or "").strip() not in _wk53)):
+                continue   # QADFIX53: a story whose record speaks of school (not «كتاب معرفي … ومدارس»، not «أحداث ثانوية»)
+            _sy52.append((((b.get("language") or "ar") == "en") != (language == "en"), -(age_fit(b, reader_age) if reader_age is not None else 0),
+                          b["book_id"] not in _cand52, b["book_id"], b))
+        _sy52.sort(key=lambda x: x[:4])
+        if _sy52:
+            _why52 = ["from the young readers' shelf, its record speaks of school life" if language == "en"
+                      else "من رف اليافعين والأطفال، وسجلّه يذكر أجواء المدرسة"]
+            _top52 = [(x[4], reason_text(_why52, language), "direct") for x in _sy52[:4]]
+            _ids52 = {b["book_id"] for b, _w, _m in _top52}
+            _young52 = lambda b: ya_shelf36(b, cards.get(b["book_id"])) or kid_shelf32(b, cards.get(b["book_id"]))
+            # QADFIX53 (cases 14.1–14.2, grave): the adult novels on the subject are no longer appended after the young readers' school
+            # stories (Törless came first in the reply with a warning): while a school story fits her, a school-age reader gets the young
+            # shelves only; and no other knowledge book of the children's shelf rides along as a «school» book
+            candidates = (_top52 + [c for c in candidates if c[0]["book_id"] not in _ids52 and _young52(c[0]) and story53(c[0])])[:6]
+            topic_nothing = False
+            it["school_young52"] = [b["book_id"] for b, _w, _m in _top52]
+            it["school_adult_out53"] = True
+    if (_sch52 and not it.get("school_young52") and not author_only and not similar_author and not it["mentioned_titles"] and not order_by
+            and candidates and school_age53(reader_age, pprefs.get("audience"), user_messages)):
+        # QADFIX53: no young school story fits (her language, her age): the knowledge books are never offered as school stories, nor an
+        # adult experimental novel («مدرسة الحمقى»); the adult novels on the subject are kept out when the visitor asked for nothing adult
+        # (the clean path below then says none fits her), otherwise they come with the plain adult-shelf word (guidance)
+        _exp53 = lambda b: bool(re.search(r"تجريبي|experimental", normalize(str(b.get("subgenres") or "")).lower()))
+        _keep53 = [c for c in candidates if (story53(c[0]) or not school_record53(c[0])) and not _exp53(c[0])]
+        if _clean_wish53(user_messages, pprefs):
+            _keep53 = [c for c in _keep53 if ya_shelf36(c[0], cards.get(c[0]["book_id"])) or kid_shelf32(c[0], cards.get(c[0]["book_id"]))]
+        if len(_keep53) != len(candidates):
+            it["school_kept_out53"] = [c[0]["book_id"] for c in candidates if c not in _keep53]
+        candidates = _keep53
+    if it.get("film_award52") and not author_only and not similar_author and not it["mentioned_titles"]:
+        # QADFIX52 (case 30.1): with the Oscars not recorded, the adapted books that fit the rest of the wish, the best known first (by their
+        # Goodreads ratings count) — «حياة باي» before a 1931 Frankenstein
+        _ad52 = dict(prefs, adaptation=prefs.get("adaptation") or "film")
+        _fb52 = [b for b in pool_before if is_available(b) and b["book_id"] not in shown and all(h(b) for h in hard)
+                 and origin_allowed(b, prefs) and adaptation_ok(b, _ad52)
+                 and (not prefs.get("genres") or (b.get("genre") or "").strip() in prefs["genres"])]
+        _fb52.sort(key=lambda b: (-(b.get("goodreads_ratings_count") or 0), b["book_id"]))
+        if _fb52:
+            _have52 = {c[0]["book_id"]: c for c in candidates}
+            candidates = [_have52.get(b["book_id"]) or (b, reason_text(honors.matches_adaptation(b["book_id"], _ad52["adaptation"]) or [], language),
+                                                        "direct") for b in _fb52[:6]]
+            topic_nothing = False
+    if (pages_max and not pages_min and len(user_messages) > 1 and not author_only and not order_by and not it["mentioned_titles"]
+            and re.search(r"(?:^| )(?:طويله|طويل|طويلة|ضخمه|ضخم|تطول|اعيش معها|long|lengthy|thick)(?: |$)", " ".join(normalize(" ".join(user_messages[:-1])).split()).lower())
+            and not re.search(r"(?:^| )(?:قصير|قصيره|قصيرة|اقصر|short|shorter)(?: |$)", " ".join(normalize(user_messages[-1]).split()).lower())
+            # QADFIX54 (case 38.3): «رواية غرامية قصيرة ما تطول» is no long book wished («ما تطول» = not long)
+            and not re.search(r"(?:^| )(?:قصير|قصيره|قصيرة|short)(?: |$)|(?:^| )(?:ما|لا|مو|مب|not|no|don t) (?:\S+ )?(?:تطول|طويل|طويله|طويلة|long)(?: |$)",
+                              " ".join(normalize(" ".join(user_messages[:-1])).split()).lower())):
+        # QADFIX52 (QAD 2026-11-27 case 50.2, minor): «رواية طويلة أعيش معها أسبوعين» → «شي أخف من كذا، ما يتعدى ٨٠٠ صفحة» → 496 / 432
+        # pages: a long book wished, then a ceiling — the longest under it (close to N) first
+        _nc52 = [b for b in pool_before if is_available(b) and b["book_id"] not in shown and all(h(b) for h in hard)
+                 and b.get("page_count") and 0.6 * pages_max <= b["page_count"] <= pages_max
+                 and (not prefs.get("genres") or (b.get("genre") or "").strip() in prefs["genres"]) and origin_allowed(b, prefs)]
+        if _nc52:
+            _nc52.sort(key=lambda b: (-b["page_count"], b["book_id"]))
+            _have_nc = {c[0]["book_id"]: c for c in candidates}
+            _why_nc = [f"about {pages_max} pages at most, as you asked" if language == "en" else f"قريب من {fmt_num(pages_max)} صفحة كما طلبت"]
+            candidates = [_have_nc.get(b["book_id"]) or (b, reason_text(_why_nc, language), "direct") for b in _nc52[:6]]
+            it["near_ceiling52"] = pages_max
     if (it["intent"] == "clarify" and len(user_messages) > 1 and _carry_from and candidates
             and (prefs.get("subgenres") or prefs.get("genres")) and any(m == "direct" for _, _, m in candidates)):
         # QADFIX7 #8 (QAD 2026-10-19, case 38.2): «خيال علمي» → «شي عربي» answered with a description of «هيدرا» and no card:
@@ -10330,11 +13874,18 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     # QADFIX23 (QAD 2026-10-29, case 37, grave): «الغريب لكامو ولا المسخ لكافكا؟» — «المسخ» matched «المسخ الصغير» of another
     # writer, while Kafka's book is here as «التحول». A title said with its author («X لـY»، «X حق Y»): a copy by someone else
     # is not that book; the named author's books in stock are looked at instead (the reply judges by their summaries)
+    if it.get("series43") and it["series43"].get("said"):
+        # QADFIX43 (case 5.1): the series named by the visitor is no title: a book found only by its words («أغنية من أجل ليا» for
+        # «أغنية الجليد والنار») is not asked about; the series' parts are
+        _sid43 = {i for i, _p in it["series43"]["parts"]}
+        _said43 = {chat_rules.title_key(m) for m in it["mentioned_titles"] if m != it["series43"]["said"]}
+        asked_books = ([b for b in asked_books if b["book_id"] in _sid43 or chat_rules.title_key(b.get("title") or "") in _said43]
+                       or [all_books[i] for i in it["series42"][1] if i in all_books])
     _title_authors = []
     for _mt in list(it["mentioned_titles"]):
         _said_by = title_author_said(_mt, " ".join(user_messages[-2:]), all_books)
-        if not _said_by:
-            continue
+        if not _said_by or (it.get("series43") and it["series43"].get("said") == _mt):
+            continue   # (QADFIX43 case 5.1: the series asked by its parts is no title of another author's)
         _hits = [b for b in match_titles([_mt], all_books) if b in asked_books]
         # QADFIX34 #9: «فوما غوردييف لغوركي» is our «فوما جوردييف — مكسيم جوركي» (out of stock): the author's name in other letters for
         # the same sounds (غ / ج / ق / ك, long vowels) is the same author, not «a book of a similar title by someone else»
@@ -10346,8 +13897,12 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
             # «ما عندي عدد صفحات … مع «الأم»» and the card «الأم — غير معروف» (5167: no author, no pages) beside Gorky's 592-page copy: a
             # copy of that title whose author is not the one the visitor named (or is not recorded) is not the book he means
             # (said in the latest message itself: «وفيه رواية ثانية بنفس الاسم لكاتب غيره؟» after «الجزيرة حقت هكسلي» asks for the other)
+            # (QADFIX46 case 35: «1984 لأورويل» — «George Orwell» on the English copy is the same person by his author record)
+            _rec46 = authors.lookup(_said_by)
+            _sp46 = [n for n in authors.names_of(_rec46) if n] if _rec46 else []
             _not33 = ([b for b in _hits if not (b.get("author") and (author_matches(_said_by, b.get("author")) or (
-                           len(_sk_by34) >= 3 and (" " + _sk_by34 + " ") in (" " + chat_rules.title_skeleton(b.get("author") or "") + " "))))]
+                           len(_sk_by34) >= 3 and (" " + _sk_by34 + " ") in (" " + chat_rules.title_skeleton(b.get("author") or "") + " "))
+                           or any(author_matches(n, b.get("author")) for n in _sp46)))]
                       if title_author_said(_mt, user_messages[-1], all_books) else [])
             if _not33:
                 asked_books = [b for b in asked_books if b not in _not33]
@@ -10356,7 +13911,7 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         _his = named_author_books([_said_by], all_books, _mt + " " + user_messages[-1], limit=3)
         if _his:
             asked_books = [b for b in asked_books if b not in _hits] + [b for b in _his if b not in asked_books]
-            _title_authors.append((_mt, _said_by, [b["title"] for b in _his]))
+            _title_authors.append((_mt, _said_by, [b["title"] for b in _his], bool(_hits)))
     if asked_books and pprefs.get("audience") in AGE_OK:
         # QADFIX14 #3 (QAD 2026-10-23, case 1.3): «وأخته عمرها ٥ تبي قصة عن الأميرات» — a title the visitor never wrote
         # («سندريلا», the model's own guess) does not bring a grown-ups' book («سندريلا سيكريت») to a child: the age check
@@ -10396,7 +13951,13 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     # the book the visitor asked about, not the alternative shown (QAD 2026-10-14, case 19; QAFIX m6 came back)
     pronoun_book = None
     _prev_reply = next((c["content"] for c in reversed(conv[:-1]) if c["role"] == "assistant"), "")
-    if _PRONOUN_ASK.search(normalize(user_messages[-1])) and "«" not in user_messages[-1] and _prev_reply:
+    _ps46 = (pronoun_said46(user_messages, last_batch, all_books, language)
+             if _prev_reply and not it.get("subject_pronoun43") else None)
+    if _ps46:
+        pronoun_book = _ps46
+        it["pronoun_said46"] = _ps46["book_id"]
+    if (_PRONOUN_ASK.search(normalize(user_messages[-1])) and "«" not in user_messages[-1] and _prev_reply and not pronoun_book
+            and not it.get("subject_pronoun43")):   # QADFIX43 (case 4.2): «شي عنه سعره …» asks for books on the subject
         for _t in re.findall(r"«([^»]{2,80})»[^.؟!\n]{0,80}?(?:غير متوفر|مو متوفر|ما هو متوفر|ما عندنا|not (?:in stock|available))", _prev_reply):
             _hit = [b for b in match_titles([_t], all_books, max_rank=0.5) if not is_available(b)]
             if _hit:
@@ -10406,19 +13967,28 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
             # «عندكم مزرعة الحيوان بالإنجليزي؟» → «كم سعرها؟»: the one copy just shown (Animal Farm), not the
             # Arabic edition the interpreter's title finds first (QAD 2026-10-15, case 42.2)
             _lb = [all_books[i] for i in last_batch if i in all_books]
-            _ed_prev = wanted_edition(user_messages[-2], language) if len(user_messages) > 1 else None
+            # QADFIX41 (case 7.2): «والعربية بكم؟» names the copy now — the Arabic one shown, not the English card
+            _ed_prev = (wanted_edition(user_messages[-1], language) or copy_lang_followup41(user_messages[-1])
+                        or (wanted_edition(user_messages[-2], language) if len(user_messages) > 1 else None))
             if _ed_prev:
                 _lb = [b for b in _lb if ((b.get("language") or "ar").strip() or "ar") == _ed_prev] or _lb
             if len(_lb) == 1:
                 pronoun_book = _lb[0]
-        if pronoun_book:
-            asked_books = [pronoun_book]
-            it["mentioned_titles"], it["intent"] = [pronoun_book["title"]], "about_book"
+    if (not pronoun_book and last_batch and _prev_reply and not it.get("mentioned_titles") and not it.get("subject_pronoun43")
+            and chat_rules.copy_of_it57(user_messages[-1]) and last_batch[0] in all_books):
+        # QADFIX57 (QAD 2026-12-02 case 10.3, grave): «وفيه منه نسخة إنجليزية؟» right after 5369 «هل أنت مستنزفة؟» was shown → «ما لقيت كتابًا
+        # عن التوتر» + two Seth Godin books: «منه» is the book just shown (the first of them), and the answer is about its copies
+        pronoun_book = all_books[last_batch[0]]
+        it["copy_of_it57"] = pronoun_book["book_id"]
+    if pronoun_book:
+        asked_books = [pronoun_book]
+        it["mentioned_titles"], it["intent"] = [pronoun_book["title"]], "about_book"
     # «The Power of Habit موجود؟»: the interpreter may give the Arabic title; the visitor's own
     # Latin-script words are tried too (QA 2026-10-08, cases 22 and 38)
     for latin in re.findall(r"[A-Za-z][A-Za-z0-9'’:,\- ]{4,}", user_messages[-1]):
         if len(latin.split()) >= 2:
-            for b in match_titles([latin.strip()], all_books, max_rank=1):
+            # (QADFIX46 case 35: "Nineteen Eighty-Four" is our «1984»)
+            for b in match_titles([latin.strip()] + ([_num_title46(latin.strip())] if _num_title46(latin) != latin else []), all_books, max_rank=1):
                 if b["book_id"] not in [x["book_id"] for x in asked_books]:
                     asked_books.insert(0, b)
     # Before anything is called «غير متوفر» (QAFIX 2026-10-11: 11 cases said it about a book we have):
@@ -10457,6 +14027,22 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                 if b["book_id"] not in [x["book_id"] for x in asked_books]:
                     asked_books.append(b)
                     other_form.append(b)
+    # QADFIX42 (QAD 2026-11-17 case 31.1, medium): «كبرياء وتحامل» was found only as «Pride and Prejudice» (English) while the Arabic
+    # translation is in stock as «كبرياء وهوى»: a copy in the other language found by another name of the work brings our copies in the
+    # page's language by the same author whose title carries a word of the title the visitor wrote
+    for b in _same_work_other_title42(it.get("mentioned_titles") or [], other_form, asked_books, all_books, language):
+        asked_books.append(b)
+        other_form.append(b)
+        it.setdefault("other_title42", []).append(b["book_id"])
+    # QADFIX46 (QAD 2026-11-21 case 35, grave): «ابي Nineteen Eighty-Four بالنسخة الانقليزية» — with the copy's language asked, a title of ours
+    # asked in that language is that copy only (the Arabic «1984» was the card)
+    if edition and asked_books:
+        _in46 = [b for b in asked_books if is_available(b) and ((b.get("language") or "ar").strip() or "ar") == edition]
+        _k46 = {chat_rules.title_key(b["title"]) for b in _in46}
+        _drop46 = [b for b in asked_books if b not in _in46 and chat_rules.title_key(b["title"]) in _k46]
+        if _in46 and _drop46:
+            asked_books = [b for b in asked_books if b not in _drop46]
+            it["edition_title46"] = [b["book_id"] for b in _in46]
     # «والجزء الثاني؟»، «وش اللي بعده؟»: the part asked for, from the series of the book named or shown
     # last (series_name + series_position, else the «next part» relation), not from the model's memory of
     # the title (QAFIX 2026-10-11, cases 22 and 28)
@@ -10511,6 +14097,26 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
             # the part from our records replaces whatever title the interpreter guessed for it («الوصايا»)
             asked_books = [part_book]
             it["intent"] = "about_book"
+    # (QADFIX51 case 9.1: also with the series' author named — «سلسلة روايات تاريخ الإسلام لجرجي زيدان، وش أول وحدة فيها؟»)
+    _sn50 = (chat_rules.series_named50(user_messages[-1], all_books)
+             if not it.get("whole_series_found") and (part_wanted == 1 or chat_rules.first_asked50(user_messages[-1])) else None)
+    if _sn50 and len(_sn50[1]) >= 2:
+        # QADFIX50 (QAD 2026-11-25 cases 46.2–46.3, medium): «طيب ارسين لوبين وش الجزء الأول منه؟» after the cards of another series →
+        # «ما عندي تفاصيل أكيدة»: the series named in the message, its first part in our records (series_position 1, else the earliest
+        # year the work first came out)
+        _f50 = chat_rules.first_of_series50(_sn50[1])
+        if _f50:
+            part_book, part_wanted = _f50[0], 1
+            asked_books = [part_book]
+            series_anchor, series_rest = None, []
+            it["intent"] = "about_book"
+            it["series_first50"] = {"series": _sn50[0], "id": part_book["book_id"], "by": _f50[1],
+                                    "year": first_published(part_book) if _f50[1] == "year" else None}
+        else:
+            # QADFIX51 (QAD 2026-11-26 case 9.1, medium; the QADFIX50 46 family): «سلسلة روايات تاريخ الإسلام لجرجي زيدان، وش أول وحدة فيها؟» →
+            # «أول جزء… فتح الأندلس» and an order made up from the list: none of its books has a part number or a first year recorded —
+            # the order is unknown to us, and the reply says so instead of presenting the list's order as the series'
+            it["series_unknown51"] = {"series": _sn50[0], "ids": [b["book_id"] for b in _sn50[1] if is_available(b)][:8]}
     # QADFIX27 #3 (QAD 2026-11-05 case 3.1, grave; 2026-11-04 cases 50.1–50.2): «قريت «غرناطة» أول جزء من ثلاثية رضوى عاشور، أبي
     # «مريمة» اللي بعدها» → «مريمة مو متوفرة» beside Walid Saif's «غرناطة (آخر الأيام)»; «خلصت الجزء الأول من ثلاثية غرناطة، الثاني
     # عندكم؟» → «ما عندي جزء آخر مسجّل»: «ثلاثية غرناطة» (2581) is one volume that holds غرناطة, مريمة and الرحيل (its summary says
@@ -10623,6 +14229,16 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
             and not chat_rules.general_words(" ".join(chat_rules.title_key(user_messages[-1]).replace(
                 chat_rules.phrase_title_key(it["mentioned_titles"][0]), " ").split()))[0]):
         it["intent"] = "about_book"
+    if it["mentioned_titles"] and not order_by:
+        # QADFIX48 (QAD 2026-11-23 case 3.1, medium): «قصة الحضارة لول ديورانت عندكم كاملة؟» → «ما أقدر أؤكد … موظف المكتبة يتحقق» with six
+        # Durant volumes among the candidates: a work stocked only as parts published under their own titles is said so, with its parts
+        for _t48 in it["mentioned_titles"][:2]:
+            _parts48 = work_parts48(_t48, all_books, author_names if author_only else None)
+            if _parts48:
+                it["work_parts48"] = {"title": _t48, "ids": [b["book_id"] for b in _parts48]}
+                _have48 = {b["book_id"] for b in asked_books}
+                asked_books = list(asked_books) + [b for b in _parts48 if b["book_id"] not in _have48]
+                break
     missing_title = (it["intent"] == "about_book" and bool(it["mentioned_titles"]) and not asked_books
                      and not similar_author and not author_only)
     # QADFIX22 (QAD 2026-10-27, case 2.1, grave): «عندكم رواية ديفيد معلوف اللي تحكي عن حياة الشاعر أوفيد؟» — the model gave a
@@ -10682,7 +14298,519 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         if len(_ok28) >= 2:
             candidates = _ok28 + [c for c in candidates if _young28(c[0])]
             it["too_young28"] = [c[0]["book_id"] for c in candidates if _young28(c[0])]
+    if (candidates and not asked_books and not author_only and not similar_author and not order_by
+            and it.get("intent") not in ("about_book", "compare")
+            and school_age53(_age28 if _age28 else reader_age, pprefs.get("audience"), user_messages) and not adult_reader):
+        # QADFIX53 (the root of the school family's third return, cases 14.1–14.2): a reader of school age gets the books made for her age
+        # first on every request — the young readers' / children's shelves, or a recorded age range (or the profile's) that holds her age —
+        # and the adult-shelf books that fit the request after them (Ibrahim 2026-10-22: a teenager may still get them, with a plain warning)
+        # (only the adult-shelf books move behind; among the young readers' and children's books the order the other rules gave stays —
+        # DECIDE1118's one year above the child's age; and a young book of another kind than the one asked — novels for a girl who asks
+        # poetry — is not put first)
+        _wg53 = set((it.get("prefs") or {}).get("genres") or ()) | set(prefs.get("genres") or ())
+        _wg53 = (_wg53 - CHILD_GENRES) or _wg53   # (the young shelves the search adds for a teenager are no kind he asked)
+        def _young53(b, _a=_age28 or reader_age):
+            c = cards.get(b["book_id"])
+            if ya_shelf36(b, c) or kid_shelf32(b, c):
+                return True
+            lo, hi = b.get("age_min"), b.get("age_max")
+            if _a is not None and (lo is not None or hi is not None):
+                return (lo is None or lo <= _a) and (hi is None or _a <= hi)
+            return bool(c and c.get("format") in ("young_adult", "children"))
+        # QADFIX57 (case 36.3, the one school-age path): with a subject asked and books on it among the candidates, a young book that is
+        # not on it does not «fit» — the Messi / Ronaldo lives are not put behind a puberty guide and a comic
+        _on53 = (lambda b: bool(topics.match(topic_phrases, b["book_id"], topic_index)[0])) if topic_phrases else None
+        if _on53 and not any(_on53(c[0]) for c in candidates):
+            _on53 = None
+        def _fits53(b):
+            if _on53 and not _on53(b):
+                return False
+            g = (b.get("genre") or "").strip()
+            if _wg53 and g not in _wg53 and not (g in CHILD_GENRES and _wg53 & {"رواية", "قصص قصيرة", "قصص مصورة", "يافعين", "أطفال"}):
+                return False
+            return _young53(b) and (not prefs.get("subgenres") or bool(matching_subgenres(b, prefs, card=cards.get(b["book_id"]))))
+        _f53 = [c for c in candidates if _fits53(c[0])]
+        if _f53 and len(_f53) < len(candidates) and not _young53(candidates[0][0]):
+            candidates = _f53 + [c for c in candidates if c not in _f53]
+            it["young_first53"] = [c[0]["book_id"] for c in _f53]
+        _ra58 = _age28 or reader_age
+        if _f53 and _ra58 is not None and _ra58 <= 15:
+            # DECIDE1203 (Ibrahim 2026-12-03 on QADFIX53 (a): «ج» — «صلحها حسب اقتراحك»): a reader of 15 or less gets the adult-shelf books
+            # only when no age-fitting book of the request remains; from 16 to 17 they still come after the age books with the plain word
+            _out58 = [c for c in candidates if not _young53(c[0])]
+            if _out58:
+                candidates = [c for c in candidates if _young53(c[0])]
+                it["teen_adult_out58"] = [c[0]["book_id"] for c in _out58]
+        _ra54 = _age28 or reader_age
+        if (_ra54 and 13 <= _ra54 <= 17 and not it.get("school_adult_out53") and not it.get("school_kept_out53")
+                and not _clean_wish53(user_messages, pprefs) and not prefs.get("avoid_content")):
+            # QADFIX54 (QAD 2026-11-29 case 6.1, medium; QADFIX53's young-first order): «ولدي ١٦ يدور رواية ملحمية: جيوش، تنين…» → Zafón and
+            # «جم الزر» (6+): the six candidates were all from the young shelves, so the adult-shelf epic fantasy came only after «عادي لو
+            # للكبار». As QADFIX53 recorded (Ibrahim 2026-10-22): the age-fitting books first, then the adult-shelf books of the kind asked
+            # (with the plain warning) — and a book made for readers eight years or more younger (6+ for 16) is not offered to him
+            _low54 = [c for c in candidates if c[0].get("age_min") is not None and c[0]["age_min"] <= _ra54 - 8]
+            if _low54 and len(candidates) - len(_low54) >= 2:
+                candidates = [c for c in candidates if c not in _low54]
+                it["too_young54"] = [c[0]["book_id"] for c in _low54]
+            if candidates and all(_young53(c[0]) for c in candidates):
+                _have54t = {c[0]["book_id"] for c in candidates}
+                _ad54 = [(b, reason_text(r, language), "direct") for s, r, b in scored
+                         if s > 0 and not _young53(b) and b["book_id"] not in _have54t and b["book_id"] not in shown and is_available(b)
+                         and all(h(b) for h in hard) and (not _wg53 or (b.get("genre") or "").strip() in _wg53)
+                         and (not prefs.get("subgenres") or bool(matching_subgenres(b, prefs, card=cards.get(b["book_id"]))))][:2]
+                if not _ad54 and prefs.get("subgenres"):
+                    _ad54 = [(b, reason_text([], language), "direct") for b in pool_before
+                             if is_available(b) and not _young53(b) and b["book_id"] not in _have54t and b["book_id"] not in shown
+                             and all(h(b) for h in hard) and (not _wg53 or (b.get("genre") or "").strip() in _wg53)
+                             and bool(matching_subgenres(b, prefs, card=cards.get(b["book_id"])))][:2]
+                if _ad54 and _ra54 <= 15 and candidates:
+                    _ad54 = []   # DECIDE1203 (QADFIX53 (a) «ج»): 15 or less — the age books of the request are there, no adult-shelf ones
+                if _ad54:
+                    candidates = candidates[:4] + _ad54
+                    it["teen_adult54"] = [c[0]["book_id"] for c in _ad54]
+    if it.get("less_known57") and candidates and not asked_books and not author_only and not order_by:
+        # QADFIX57 (case 11.1; INBOX1201 item 2): «مو من الكتب اللي الكل يعرفها / مو رائجة» — the books most read on Goodreads (20,000 ratings
+        # or more) come after the others, the order among each part kept
+        _pop57 = lambda b: (b.get("goodreads_ratings_count") or 0) >= 20000
+        if any(not _pop57(c[0]) for c in candidates) and any(_pop57(c[0]) for c in candidates):
+            candidates = [c for c in candidates if not _pop57(c[0])] + [c for c in candidates if _pop57(c[0])]
+            it["less_known57"] = [c[0]["book_id"] for c in candidates if _pop57(c[0])][:6] or True
+    _rk57 = _age28 or reader_age
+    _gk57 = set((it.get("prefs") or {}).get("genres") or ()) | set(latest.get("genres") or ())
+    if (candidates and _rk57 is not None and _rk57 <= 17 and pprefs.get("audience") in ("children", "young_adult")
+            and "قصص مصورة" in _gk57 and not author_only and not asked_books and not similar_author and not order_by
+            and it.get("intent") not in ("about_book", "compare") and not _clean_wish53(user_messages, pprefs)):
+        # QADFIX57 (QAD 2026-12-02 cases 6.1–6.2, grave — the kind asked, on the one school-age path): "My daughter is 15 and loves graphic
+        # novels, anything in English?" then "comics, not novels" → "I don't have a confirmed graphic novel" + young-shelf novels twice,
+        # while 4942 (14+), 4901 / 4986 (12+), 5059 (13+), Persepolis and Maus are English comics in stock: the young readers' shelf was
+        # added to the kind asked (wanted_genres) and its novels filled the candidates. Comics asked for a reader of school age are
+        # comics from every shelf: those whose recorded age holds the reader first, then the adult-shelf ones with no age recorded
+        # (Ibrahim 2026-10-22: with the plain word); a recorded minimum age above a teenager's is never offered (QADFIX56 (a) as it stands)
+        _comic57 = lambda b: ((b.get("genre") or "").strip() == "قصص مصورة" or (cards.get(b["book_id"]) or {}).get("format") == "comics"
+                              or any(re.search(r"مصور|مانجا|manga|graphic|comic", normalize(str(s)).lower()) for s in _json_list(b.get("subgenres"))))
+        _av57 = tuple(pprefs.get("avoid") or ())
+        _aud57 = "young_adult" if _rk57 >= 13 else "children"
+        def _ok57(b):
+            c = cards.get(b["book_id"])
+            if not (is_available(b) and b.get("active", 1) and b["book_id"] not in shown and _comic57(b)):
+                return False
+            if edition and ((b.get("language") or "ar").strip() or "ar") != edition:
+                return False
+            if not refusals_ok(b, c, prefs, exclusions) or not age_allowed(c, _aud57, _av57, b, _rk57):
+                return False
+            if price_max and not (b.get("price") and 0 < b["price"] <= price_max):
+                return False
+            lo, hi = b.get("age_min"), b.get("age_max")
+            if lo is not None and (lo > _rk57 or (_rk57 >= 13 and lo <= _rk57 - 8)):
+                return False
+            return hi is None or hi >= _rk57 - 1
+        _have57 = {c[0]["book_id"] for c in candidates}
+        _kc57 = [c for c in candidates if _comic57(c[0]) and _ok57(c[0]) or (_comic57(c[0]) and c[0]["book_id"] in shown)]
+        if len(_kc57) < 3 or not _comic57(candidates[0][0]):
+            _pool57 = [b for b in all_books.values() if b["book_id"] not in _have57 and _ok57(b)]
+            _agey57 = lambda b: b.get("age_min") is not None or b.get("age_max") is not None or ya_shelf36(b, cards.get(b["book_id"])) or kid_shelf32(b, cards.get(b["book_id"]))
+            _pool57.sort(key=lambda b: (not _agey57(b), ((b.get("language") or "ar") == "en") != (language == "en" or edition == "en"),
+                                        abs((b.get("age_min") or _rk57) - _rk57), -(b.get("goodreads_ratings_count") or 0), b["book_id"]))
+            _yg57 = [b for b in _pool57 if _agey57(b)][:4]
+            _ad57 = [b for b in _pool57 if not _agey57(b)][:2]
+            if _rk57 <= 15 and (_yg57 or any(_agey57(c[0]) for c in _kc57)):
+                # DECIDE1203 (QADFIX53 (a) «ج»): 15 or less — adult-shelf comics only when no comic for his age remains
+                _ad57 = []
+                _kc57 = [c for c in _kc57 if _agey57(c[0])]
+            _why57y = ["comics, its recorded age fits the reader" if language == "en" else "قصة مصورة، وعمرها المسجّل يناسب القارئ"]
+            _why57a = ["comics from the adult shelf, no age recorded" if language == "en" else "قصة مصورة من رف الكبار، وما لها عمر مسجّل"]
+            _kc57 = sorted(_kc57, key=lambda c: not _agey57(c[0]))
+            _new57 = ([c for c in _kc57 if _agey57(c[0])] + [(b, reason_text(_why57y, language), "direct") for b in _yg57]
+                      + [c for c in _kc57 if not _agey57(c[0])] + [(b, reason_text(_why57a, language), "direct") for b in _ad57])
+            if _new57:
+                _ids57 = {c[0]["book_id"] for c in _new57}
+                candidates = _new57 + [c for c in candidates if c[0]["book_id"] not in _ids57]
+                it["kind57"] = [c[0]["book_id"] for c in _new57]
+                if _rk57 >= 13:
+                    _adl57 = [c[0]["book_id"] for c in _new57 if not _agey57(c[0])]
+                    it["teen_adult54"] = list(dict.fromkeys(_adl57 + [i for i in (it.get("teen_adult54") or ()) if i not in _ids57 or i in _adl57]))
+                topic_nothing = False
+    _ra55 = _age28 or reader_age
+    # QADFIX57 (QAD 2026-12-02 cases 36.3 / 2.1 / 6.1, grave — one path for a reader of school age): the person rules below were for a
+    # child of 12 or less only, so a boy of 13 asking for Messi or Ronaldo got «ما لقيت» and a puberty guide while 2803 / 2819 are in
+    # stock. A reader of school age (≤ 17) is searched for on every shelf by the person he names, the books for his age first and the
+    # adult-shelf books after them with the plain word (Ibrahim 2026-10-22; QADFIX53's order, (a) of QADFIX53 / QADFIX56 unchanged).
+    # For a teenager a taste refused («ما يحب الرعب») does not stop it: the content asked to avoid is checked on each book instead
+    _teen57 = (_ra55 is not None and 13 <= _ra55 <= 17 and pprefs.get("audience") in ("children", "young_adult"))
+    if (not author_only and not asked_books and not order_by and not similar_author and _ra55 is not None
+            and ((_ra55 <= 12 and pprefs.get("audience") == "children" and not prefs.get("avoid_content")) or _teen57)
+            and it.get("intent") not in ("about_book", "compare")
+            and not _clean_wish53(user_messages, pprefs)):
+        # QADFIX55 (QAD 2026-11-30 case 8.1, grave): «ولدي ١١ سنة مجنون برشلونة وميسي» → «لغز كرة القدم» and «nothing on Messi» while
+        # «ميسي: القصة الكاملة» (2803, the biography shelf, no age recorded) is in stock — the child path offers only books checked for his
+        # age, so a person named in a child's request was never looked for on the other shelves. Ibrahim 2026-10-22: the books for his age
+        # first, an adult-shelf book after them with a plain warning — here the life story of the person named (a word of the request in
+        # the title of a biography in stock, rare among the biographies' titles), at most two, after the age books
+        _bio55 = [b for b in all_books.values() if (b.get("genre") or "").strip() in ("سيرة ذاتية", "مذكرات", "سير", "سيرة")
+                  and is_available(b) and b.get("active", 1)]
+        _tc55 = {}
+        for b in _bio55:
+            for w in set(strip_al(x) for x in chat_rules.title_key(b.get("title") or "").split()):
+                _tc55[w] = _tc55.get(w, 0) + 1
+        _asked55 = set()
+        _lw55 = {strip_al(y) for x in normalize(re.sub(r"[؟?!.،,:;()«»\"]", " ", user_messages[-1] or "")).split()
+                 for y in {x, x[1:] if x[:1] in "وبل" and len(x) > 4 else x}}
+        for _u55 in list((it.get("prefs") or {}).get("unsupported_requests") or []):
+            # (the subjects the interpreter read, each word also said by the visitor now: «طيب» of «طيب شي يشبهها» is no name)
+            for x in normalize(re.sub(r"[؟?!.،,:;()«»\"]", " ", _u55 or "")).split():
+                for y in {x, x[1:] if x[:1] in "وبل" and len(x) > 4 else x}:
+                    y = strip_al(y)
+                    if len(y) >= 3 and y not in topics._STOP and not y.isdigit() and y in _lw55:
+                        _asked55.add(y)
+        _subj_own57 = set(_asked55)   # (QADFIX57: the words the interpreter's subjects gave)
+        # (QADFIX55b, the replay: the interpreter dropped «ميسي» from its subjects — a word of four letters or more of the visitor's own message
+        # counts too; «طيب» and the like are shorter, and a word common to the biographies' titles never names one person)
+        _lw4 = {y for y in _lw55 if len(y) >= 4 and y not in topics._STOP and not y.isdigit()}
+        if _lw4:
+            _all4 = {}
+            for b in all_books.values():
+                for w in set(strip_al(x) for x in chat_rules.title_key(b.get("title") or "").split()) & _lw4:
+                    _all4[w] = _all4.get(w, 0) + 1
+            _asked55 |= {w for w in _lw4 if _all4.get(w, 0) <= 3}   # (a name, rare in all our titles: «ميسي» yes, «مجنون» no)
+        if _teen57:
+            # (QADFIX57, a teenager: only a known figure's name — «ميسي»، «رونالدو» — not any rare word of a longer message: "year" of
+            # "a 15-year-old" brought «The Year of Magical Thinking»)
+            _asked55 = {w for w in _asked55 if topics.famous_forms57(w, chat_rules.name_skel56) or topics.football_person55(w)}
+        elif _lw4:
+            # (QADFIX57, the replay of case 2.2: «عادي لو كتاب للكبار، هي تقرا كويس» → «أن تقرأ لوليتا في طهران» — «تقرا» was a rare word of the
+            # biographies' titles. A word of the visitor's own message counts only as a known figure's name; the interpreter's subjects as before)
+            _asked55 = {w for w in _asked55 if w not in _lw4 or w in _subj_own57
+                        or topics.famous_forms57(w, chat_rules.name_skel56) or topics.football_person55(w)}
+        _have55 = {c[0]["book_id"] for c in candidates}
+        _kp55 = [b for b in _bio55 if b["book_id"] not in _have55 and b["book_id"] not in shown
+                 and any(_tc55.get(w, 9) <= 2 and len(w) >= 3 for w in set(strip_al(x) for x in chat_rules.title_key(b.get("title") or "").split()) & _asked55)
+                 and refusals_ok(b, cards.get(b["book_id"]), prefs, exclusions)
+                 and not (edition and ((b.get("language") or "ar").strip() or "ar") != edition)
+                 and not (price_max and not (b.get("price") and 0 < b["price"] <= price_max))
+                 and not (b.get("age_min") is not None and b["age_min"] > _ra55 + 1)
+                 and (not _teen57 or age_allowed(cards.get(b["book_id"]), "young_adult", tuple(pprefs.get("avoid") or ()), b, _ra55))][:2]
+        # QADFIX56 (QAD 2026-12-01 case 7.1, grave; the QADFIX55 8.1 family): «ولدي عمره ٩ ومنبهر بأينشتاين» → «nothing about him» while 4545
+        # «أينشتين والنسبية» and 1361 «آينشتاين والنظرية النسبية» are in stock — the search above looked at the biography shelf only, by the
+        # title's exact spelling. A person named in a child's request (a subject the interpreter read that the visitor wrote himself, which
+        # is the family name of a person among our authors and rare in our titles) is looked for on every shelf — in the title and author
+        # first, then the keywords / subjects, then the summary — with a foreign name's spelling evened out (long vowels, hamza, madda:
+        # أينشتاين = آينشتاين = أينشتين = اينشتاين); the biography rule above stays as it was
+        _sk56 = chat_rules.name_skel56
+        # (a person's family name: the last word of a catalog author of two to four words, never a body's name «مركز … / دار …»)
+        _auth_sk56 = {_sk56(p.split()[-1]) for b in all_books.values()
+                      for p in re.split(r"\s+و(?=\S{3})|،|,", normalize(b.get("author") or "")) if 2 <= len(p.split()) <= 4
+                      and len(p.split()[-1]) >= 5 and not re.match(r"(?:مركز|دار|مجموعه|جامعه|وزاره|هيئه|مؤسسه|جمعيه|نادي|مكتبه|فريق|لجنه)", p.strip())}
+        _ttl_sk56 = {}
+        for b in all_books.values():
+            if is_available(b):
+                for w in {_sk56(strip_al(x)) for x in normalize(b.get("title") or "").split() if len(x) >= 3}:
+                    _ttl_sk56[w] = _ttl_sk56.get(w, 0) + 1
+        # (QADFIX57, the replay of case 2.2: «عادي لو كتاب للكبار…» after «بنتي ١١ مهووسة بنيوتن» — a person the visitor named in his messages of
+        # this request, not only in the last one)
+        _lwr57 = {strip_al(y) for t in user_messages[-3:-1] for x in normalize(re.sub(r"[؟?!.،,:;()«»\"]", " ", t or "")).split()
+                  for y in {x, x[1:] if x[:1] in "وبل" and len(x) > 4 else x}}
+        # (the interpreter's subjects that the visitor wrote himself — not any rare word of his message: «الروضة» is no person)
+        _subj56 = {strip_al(y) for _u in ((it.get("prefs") or {}).get("unsupported_requests") or [])
+                   for x in normalize(re.sub(r"[؟?!.،,:;()«»\"]", " ", _u or "")).split()
+                   for y in {x, x[1:] if x[:1] in "وبل" and len(x) > 4 else x} if _sk56(strip_al(y)) in {_sk56(m) for m in _lw55 | _lwr57}}
+        # QADFIX57 (QAD 2026-12-02 case 2.1, grave): «بنتي ١١ مهووسة بنيوتن» → «ما لقيت» while 3446 «لم تسقط التفاحة على رأس نيوتن» is in
+        # stock — Newton is no author of ours, and only our authors' family names counted as persons. A well-known figure (a closed
+        # list: scientists, inventors, explorers, leaders, artists, players — topics.FAMOUS57) is a person too
+        _pw56 = {_sk56(w) for w in _subj56 if len(w) >= 5 and _ttl_sk56.get(_sk56(w), 0) <= 5 and _sk56(w) in _auth_sk56}
+        # (a figure of the list is matched by its listed spellings themselves, not by the skeleton: «نيوتن» is never «فالنتينا», «رونالدو»
+        # never «رونالد»)
+        _px57 = set()
+        # (the visitor's own words count too: deepseek read «بنتي ١١ مهووسة بنيوتن والجاذبية» as «الجاذبية، الفيزياء، العلماء» — no Newton)
+        for w in set(_subj56) | {w for w in _lw55 | _lwr57 if len(w) >= 4 and topics.famous_forms57(w, _sk56)}:
+            if len(w) >= 4 and _sk56(w) not in _pw56 and _ttl_sk56.get(_sk56(w), 0) <= 5:
+                _fm57 = topics.famous_forms57(w, _sk56)
+                if _fm57:
+                    _px57 |= _fm57
+        if (_pw56 or _px57) and len(_kp55) < 2:
+            def _tier56(b):
+                _w = lambda k: {_sk56(strip_al(v)) for x in normalize(str(b.get(k) or "")).split() if len(x) >= 3
+                                for v in (x, x[1:] if x[:1] in "وبلف" and len(x) > 5 else x)}
+                _x = lambda k: {strip_al(v) for x in normalize(str(b.get(k) or "")).lower().split() if len(x) >= 3
+                                for v in (x, x[1:] if x[:1] in "وبلف" and len(x) > 4 else x)}
+                _hit = lambda *ks: bool(_pw56 & set().union(*(_w(k) for k in ks))) or bool(_px57 & set().union(*(_x(k) for k in ks)))
+                if _hit("title", "author"):
+                    return 0
+                if _hit("keywords", "subjects"):
+                    return 1
+                return 2 if _hit("summary") else None
+            _simple56 = re.compile(r"تبسيط|مبسط|بسط|سهل|سهله|للمبتدئين|غير المتخصص|للناشئه|للاطفال|للصغار|simple|beginner|children")
+            _ids_kp = {b["book_id"] for b in _kp55}
+            _more56 = [b for b in all_books.values() if is_available(b) and b.get("active", 1) and b["book_id"] not in _have55
+                       and b["book_id"] not in shown and b["book_id"] not in _ids_kp and _tier56(b) is not None
+                       and refusals_ok(b, cards.get(b["book_id"]), prefs, exclusions)
+                       and not (edition and ((b.get("language") or "ar").strip() or "ar") != edition)
+                       and not (price_max and not (b.get("price") and 0 < b["price"] <= price_max))
+                       and not (b.get("age_min") is not None and b["age_min"] > _ra55 + 1)
+                       and (not _teen57 or age_allowed(cards.get(b["book_id"]), "young_adult", tuple(pprefs.get("avoid") or ()), b, _ra55))]
+            _more56.sort(key=lambda b: (_tier56(b), not _simple56.search(normalize(" ".join(str(b.get(k) or "") for k in ("title", "summary", "keywords")))),
+                                        b.get("page_count") or 9999, b["book_id"]))
+            if _more56:
+                _kp55 = (_kp55 + _more56)[:2]
+                it["kid_person56"] = [b["book_id"] for b in _more56[:2]]
+        if _kp55:
+            _why55 = ["a life story of the person he asked about, from the adult shelf" if language == "en" else "سيرة الشخص اللي طلبه، من رف الكبار"]
+            _why56 = ["about (or by) the person he asked about, from the adult shelf" if language == "en" else "عن الشخص اللي طلبه أو بقلمه، من رف الكبار"]
+            _kpc57 = [(b, reason_text(_why56 if b["book_id"] in set(it.get("kid_person56") or ()) else _why55, language), "direct") for b in _kp55]
+            if topic_phrases and not any(topics.match(topic_phrases, c[0]["book_id"], topic_index)[0] for c in candidates[:4]):
+                # (QADFIX57, the replay of case 2.2: no book for his age is on the subject — unrated comics came first, «لم تسقط التفاحة على رأس
+                # نيوتن» fifth: the person's own book comes first, said to be from the adult shelf)
+                candidates = _kpc57 + candidates[:4]
+                it["kid_person_first57"] = True
+            else:
+                candidates = candidates[:4] + _kpc57
+            topic_nothing = False
+            it["kid_person55"] = [b["book_id"] for b in _kp55]
+    # (QADFIX55b, the replay: "I'm 14" left no reader age when the interpreter gave none — the visitor's own age said in English counts)
+    _rm55 = _ra55 if _ra55 is not None else next((a for a in (chat_rules.self_age_en(t) for t in reversed(user_messages)) if a is not None), None)
+    if (((_rm55 is not None and _rm55 <= 17) or (_rm55 is None and pprefs.get("audience") in ("children", "young_adult")))
+            and not author_only and not asked_books and not order_by and not similar_author
+            and chat_rules.mild_scare55(user_messages[-1])):
+        _ra55 = _rm55 if _rm55 is not None else (14 if pprefs.get("audience") == "young_adult" else 9)
+        # QADFIX55 (QAD 2026-11-30 case 48.1, medium): "I'm 14 and I like horror but nothing too scary" → Mexican Gothic (adult shelf) first:
+        # «not too scary» limits how strong the scare is — the young shelves' gently spooky books for his age come first (QADFIX53's order:
+        # the age-fitting books first), the adult-shelf horror after them
+        def _young55(b):
+            c = cards.get(b["book_id"])
+            return ya_shelf36(b, c) or kid_shelf32(b, c)
+        _ms55 = [b for b in all_books.values() if is_available(b) and b.get("active", 1) and b["book_id"] not in shown and _young55(b)
+                 and chat_rules.scary_record55(b) and age_fit(b, _ra55) >= 0
+                 and not (b.get("age_min") is not None and b["age_min"] <= _ra55 - 8)
+                 and refusals_ok(b, cards.get(b["book_id"]), prefs, exclusions)
+                 and not (edition and ((b.get("language") or "ar").strip() or "ar") != edition)]
+        _ms55.sort(key=lambda b: (((b.get("language") or "ar") == "en") != (language == "en"), -(age_fit(b, _ra55) or 0), b["book_id"]))
+        if _ms55:
+            _have_ms = {c[0]["book_id"]: c for c in candidates}
+            _why_ms = ["a gently spooky book from the young readers' shelf" if language == "en" else "رعب خفيف من رف اليافعين"]
+            _top_ms = [_have_ms.get(b["book_id"]) or (b, reason_text(_why_ms, language), "direct") for b in _ms55[:4]]
+            _ids_ms = {b["book_id"] for b in _ms55[:4]}
+            candidates = (_top_ms + [c for c in candidates if c[0]["book_id"] not in _ids_ms and _young55(c[0])]
+                          + [c for c in candidates if c[0]["book_id"] not in _ids_ms and not _young55(c[0])])[:6]
+            topic_nothing = False
+            it["mild55"] = [b["book_id"] for b in _ms55[:4]]
+    if price_max and not price_missing and candidates and not asked_books:
+        # QADFIX53 (the 49 table's fresh «بحدود ٢٥ تقريبا»): a children's book at 49.22 rode along from another path under a 25 SAR limit
+        # while the guidance says every book in facts is within it — the price the visitor set holds for every candidate
+        _pc53 = [c for c in candidates if c[0].get("price") and 0 < c[0]["price"] <= price_max]
+        if _pc53:
+            candidates = _pc53
+    _np53 = chat_rules.price_about53(user_messages) if price_max and not order_by and not asked_books and not author_only else None
+    if _np53:
+        # QADFIX53 (QAD 2026-11-28 case 49.3, grave): «يعني ما عندكم شي بأربعين ريال تقريبا؟» → two books at 22: «about N» keeps N as the
+        # ceiling and brings the books nearest under it first (from 60% of it up), the ones already found first among equals
+        _have_np = {c[0]["book_id"]: c for c in candidates}
+        _near_np = sorted({b["book_id"]: b for b in list(pool) + [c[0] for c in candidates]
+                           if is_available(b) and b.get("price") and 0.6 * _np53 <= b["price"] <= _np53 and all(h(b) for h in hard)
+                           and b["book_id"] not in shown}.values(), key=lambda b: (-b["price"], b["book_id"] not in _have_np, b["book_id"]))
+        if _near_np:
+            _why_np = [f"about {_np53} SAR, as you asked" if language == "en" else f"سعره قريب من {fmt_num(_np53)} ريال كما طلبت"]
+            _top_np = [_have_np.get(b["book_id"]) or (b, reason_text(_why_np, language), "direct") for b in _near_np[:4]]
+            candidates = _top_np + [c for c in candidates if c[0]["book_id"] not in {b["book_id"] for b in _near_np[:4]}]
+            it["near_price53"] = [_np53, [b["book_id"] for b in _near_np[:4]]]
+    if it.get("field54") and candidates and not order_by and not asked_books and re.search(
+            r"(?:^| )(?:مبسط|مبسطه|ببساطه|بسيط|بسيطه|سهل|سهله|يفهمني|افهم|يشرح|يشرحلي|شرح|simple|simply|explain|understand|beginner)(?: |$)",
+            " ".join(normalize(re.sub(r"[؟?!.،,:]", " ", _last_msg)).split()).lower()):
+        # QADFIX54 (case 28.1): «بشرح مبسط جداً … أبي كتاب يفهمني التضخم» — among the field's books, the ones whose own record says they explain
+        # it simply (a simplified / introductory book) first
+        _simple54 = re.compile(r"مبسط|ابسط|تبسيط|للمبتدئين|اشرحه|simple|introduction|beginner|for dummies")
+        _fld54m = lambda b: topics.match(list(it["field54"]), b["book_id"], topic_index)[0] >= topics.TITLE
+        _fb54 = [c for c in candidates if _fld54m(c[0])
+                 and _simple54.search(normalize(" ".join(str(c[0].get(k) or "") for k in ("title", "subgenres", "summary", "keywords"))).lower())]
+        _fb54 = _fb54 or [(b, reason_text(r or [], language), "direct") for s, r, b in scored
+                          if s > 0 and is_available(b) and all(h(b) for h in hard)
+                          and topics.match(list(it["field54"]), b["book_id"], topic_index)[0] >= topics.TITLE
+                          and _simple54.search(normalize(" ".join(str(b.get(k) or "") for k in ("title", "subgenres", "summary", "keywords"))).lower())][:2]
+        if _fb54:
+            _ids54f = {c[0]["book_id"] for c in _fb54}
+            candidates = _fb54 + [c for c in candidates if c[0]["book_id"] not in _ids54f]
+    if it.get("new_gen54") and candidates and not order_by and not asked_books:
+        # QADFIX54 (case 49.1): «من الجيل الجديد» — the books of the last ten years first (newest first), the others after in their order
+        _yr54 = lambda b: b.get("original_year") or b.get("publication_year") or 0
+        _now54 = time.localtime().tm_year
+        _have54 = {c[0]["book_id"]: c for c in candidates}
+        _more54 = [(b, reason_text(r or [], language), "direct") for s, r, b in scored
+                   if s > 0 and b["book_id"] not in _have54 and b["book_id"] not in shown and is_available(b) and all(h(b) for h in hard)
+                   and _yr54(b) >= _now54 - 10]
+        _new54 = sorted([c for c in candidates if _yr54(c[0]) >= _now54 - 10] + _more54, key=lambda c: -_yr54(c[0]))[:6]
+        candidates = _new54 + [c for c in candidates if c not in _new54]
+        it["new_gen54"] = [c[0]["book_id"] for c in _new54[:6]] or True
+    _exn55 = (chat_rules.example_names54(user_messages[-1], known=_known55)
+              if not author_only and not asked_books and not order_by and not similar_author else [])
+    if _exn55 and candidates is not None:
+        # QADFIX55 (case 5.1): the people given as examples — their own books (the author is the example) and the books whose title names
+        # them come first, one per name in turn, then the others in their order
+        _tk55 = lambda s: {{"ابن": "بن", "ابي": "ابو", "ابا": "ابو"}.get(strip_al(w), strip_al(w)) for w in chat_rules.title_key(s or "").split()}
+        def _exr55(b, n):
+            _nk = _tk55(n)
+            if _nk and _nk <= _tk55(b.get("author")):
+                return 2
+            return 1 if _nk and _nk <= _tk55(b.get("title")) else 0
+        _have_ex = {c[0]["book_id"]: c for c in candidates}
+        _per55 = []
+        for _n55 in _exn55:
+            _bs = sorted({b["book_id"]: b for b in [c[0] for c in candidates] + list(pool) if is_available(b) and b["book_id"] not in shown
+                          and all(h(b) for h in hard) and _exr55(b, _n55)}.values(),
+                         key=lambda b: (-_exr55(b, _n55), len(_tk55(b.get("title"))), b["book_id"] not in _have_ex, b["book_id"]))
+            _per55.append(_bs)
+        _ord55 = []
+        for k in range(3):
+            for _bs in _per55:
+                if k < len(_bs) and _bs[k]["book_id"] not in {b["book_id"] for b in _ord55}:
+                    _ord55.append(_bs[k])
+        if _ord55:
+            _why_ex = ["one of the examples you named" if language == "en" else "عن أحد الأمثلة اللي ذكرتها أو بقلمه"]
+            _top_ex = [_have_ex.get(b["book_id"]) or (b, reason_text(_why_ex, language), "direct") for b in _ord55[:4]]
+            candidates = _top_ex + [c for c in candidates if c[0]["book_id"] not in {b["book_id"] for b in _ord55[:4]}]
+            topic_nothing = False
+            it["examples55"] = [b["book_id"] for b in _ord55[:4]]
+    _ep55 = chat_rules.era_poets55(user_messages[-1]) if not author_only and not asked_books and not similar_author else None
+    if _ep55:
+        # QADFIX55 (case 46.2): an era of Arabic poetry → the books of its well-known poets (by author or title), poetry first
+        _txt55 = lambda b: " " + " ".join(normalize((b.get("author") or "") + " " + (b.get("title") or "")).split()) + " "
+        _eb55 = [b for b in all_books.values() if is_available(b) and b.get("active", 1) and b["book_id"] not in shown
+                 # (QADFIX56, case 9.1: a book whose own title names that era's poetry — «في الشعر الجاهلي» — is one too)
+                 and (_ep55[1].search(_txt55(b)) or (chat_rules.era_poets55(b.get("title") or "") or (None,))[0] == _ep55[0])
+                 # (QADFIX56, case 9.1: a novel or a children's book naming a poet in its title — «غراميات شارع الأعشى» — is not his poetry)
+                 and (_ep55[1].search(" " + " ".join(normalize(b.get("author") or "").split()) + " ")
+                      or (b.get("genre") or "").strip() not in ("رواية", "قصص قصيرة", "قصص مصورة"))
+                 and ((b.get("genre") or "").strip() not in CHILD_GENRES or pprefs.get("audience") in ("children", "young_adult"))
+                 and (not edition or ((b.get("language") or "ar").strip() or "ar") == edition)
+                 and not (price_max and not (b.get("price") and 0 < b["price"] <= price_max))]
+        _eb55.sort(key=lambda b: ((b.get("genre") or "").strip() != "شعر", b["book_id"]))
+        if _eb55:
+            _have_ep = {c[0]["book_id"]: c for c in candidates}
+            _why_ep = [f"by or about a poet of that era" if language == "en" else "لشاعر من ذلك العصر أو عنه"]
+            candidates = ([_have_ep.get(b["book_id"]) or (b, reason_text(_why_ep, language), "direct") for b in _eb55[:4]]
+                          + [c for c in candidates if c[0]["book_id"] not in {b["book_id"] for b in _eb55[:4]}])
+            topic_nothing = False
+            it["era_poet55"] = [_ep55[0], [b["book_id"] for b in _eb55[:4]]]
+    _her56 = chat_rules.heritage56(user_messages[-1]) if not author_only and not asked_books and not similar_author else None
+    if _her56 and candidates is not None:
+        # QADFIX56 (case 11.1): physicians / scientists / philosophers of the Arab heritage → the books by or about its figures (title or
+        # author), before books where the kind word only appears (modern health memoirs)
+        _txt56 = lambda b: " " + " ".join(normalize((b.get("author") or "") + " " + (b.get("title") or "")).split()) + " "
+        _hb56 = [b for b in all_books.values() if is_available(b) and b.get("active", 1) and b["book_id"] not in shown
+                 and _her56[1].search(_txt56(b)) and refusals_ok(b, cards.get(b["book_id"]), prefs, exclusions)
+                 and (not edition or ((b.get("language") or "ar").strip() or "ar") == edition)
+                 and not (price_max and not (b.get("price") and 0 < b["price"] <= price_max))
+                 and (b.get("genre") or "").strip() not in CHILD_GENRES]
+        _hb56.sort(key=lambda b: (not _her56[1].search(" " + " ".join(normalize(b.get("title") or "").split()) + " "), b["book_id"]))
+        if _hb56:
+            _have_h56 = {c[0]["book_id"]: c for c in candidates}
+            _why_h56 = ["by or about a figure of that heritage" if language == "en" else "عن أحد أعلام ذلك التراث أو بقلمه"]
+            # (replay: deepseek still began with the modern memoir the subject «الأطباء» found — after the heritage's own books only the
+            # books whose record speaks of that heritage stay; a modern book with the kind word alone is not about it)
+            _onher56 = re.compile(r"تراث|الحضاره الاسلاميه|الحضاره العربيه|العصر الذهبي|علماء الاسلام|علماء المسلمين|العلماء المسلمين|العلماء العرب"
+                                  r"|القرون الوسطي|medieval|golden age|islamic civili")
+            _rest56 = [c for c in candidates if c[0]["book_id"] not in {b["book_id"] for b in _hb56[:4]}]
+            _rest56 = [c for c in _rest56 if _her56[1].search(_txt56(c[0])) or _onher56.search(
+                normalize(" ".join(str(c[0].get(k) or "") for k in ("title", "summary", "keywords", "subjects"))).lower())]
+            candidates = [_have_h56.get(b["book_id"]) or (b, reason_text(_why_h56, language), "direct") for b in _hb56[:4]] + _rest56
+            topic_nothing = False
+            it["heritage56"] = [_her56[0], [b["book_id"] for b in _hb56[:4]]]
+    _act56 = re.compile(r"ملصق|ملصقات|استيكر|تلوين|لون واكتشف|انشطه|نشاط|لاصق|صلصال|متاهات|sticker|colou?ring|activity|activities|puzzle")
+    if (candidates and not asked_books and re.search(r"(?:^| )[وبل]?(?:ال)?(?:قصه|قصص|روايه|روايات|حكايه|حكايات|story|stories|novel|novels)(?: |$)",
+                                                     " ".join(normalize(" ".join(user_messages[-3:])).split()).lower())
+            and not _act56.search(normalize(" ".join(user_messages[-3:])).lower())):
+        # QADFIX56 (QAD 2026-12-01 case 46.2, medium): «رواية تكون بطلتها قطة» → «أبيها لبنتي ٨ سنين» → a foam sticker book («القطّة») beside
+        # one story, while 1060 «قصة النورس والقط…» (8+) is in stock: a story asked is a story — an activity book (stickers, colouring,
+        # activities) whose title carries the subject word comes after the story books, never before them
+        _isact56 = lambda b: bool(_act56.search(normalize(" ".join(str(b.get(k) or "") for k in ("title", "subgenres", "keywords"))).lower()))
+        if any(_isact56(c[0]) for c in candidates) and not all(_isact56(c[0]) for c in candidates):
+            candidates = [c for c in candidates if not _isact56(c[0])] + [c for c in candidates if _isact56(c[0])]
+            it["activity_last56"] = True
+    if it.get("angle56") and candidates is not None and not author_only and not asked_books and topic_phrases:
+        # QADFIX56 (case 6.1): the books on the idea whose own record takes the stance asked («تمجد الفرد والرأسمالية»، «المدافعة عن السوق
+        # الحر» for a defence; «في نقد …» for a critique) come first — from every shelf the visitor's wishes allow, not only the six found —
+        # then the others on the idea, the opposite stance last
+        _ids56 = [w for p in topic_phrases for w in normalize(p).split()
+                  if strip_al(w) in topics.IDEAS56 or (w[:1] in "وبل" and strip_al(w[1:]) in topics.IDEAS56)]
+        _ids56 += [x for w in list(_ids56) for f in topics.stems(w) for x in topics._SAME_AS.get(f, ())]   # (communism ~ Marxism ~ Marx)
+        _stn56 = it["angle56"]
+        _rk56 = lambda b: chat_rules.angle_rank56(b, _stn56, _ids56)
+        _sub56 = lambda b: topics.match(list(topic_phrases), b["book_id"], topic_index)[0]
+        _have56 = {c[0]["book_id"]: c for c in (candidates or [])}
+        _side56 = sorted([b for b in all_books.values() if is_available(b) and b.get("active", 1) and b["book_id"] not in shown
+                          and all(h(b) for h in hard) and refusals_ok(b, cards.get(b["book_id"]), prefs, exclusions)
+                          and (not prefs.get("genres") or (b.get("genre") or "").strip() in set(prefs["genres"]))
+                          and _rk56(b) == 0 and _sub56(b) > 0],
+                         key=lambda b: (-_sub56(b), b["book_id"] not in _have56, b["book_id"]))[:3]
+        _why56a = ["takes the side you asked for, by its summary" if language == "en" else "نبذته تقول إنه يأخذ الموقف اللي طلبته"]
+        candidates = ([_have56.get(b["book_id"]) or (b, reason_text(_why56a, language), "direct") for b in _side56]
+                      + sorted([c for c in (candidates or []) if c[0]["book_id"] not in {b["book_id"] for b in _side56}],
+                               key=lambda c: _rk56(c[0])))
+        if _side56:
+            topic_nothing = False
+        it["angle_side56"] = [b["book_id"] for b in _side56]
+        it["angle55"] = [c[0]["book_id"] for c in candidates if _rk56(c[0]) == 2]
+    elif candidates and not author_only and not asked_books and chat_rules.angle_within55(user_messages[-1]):
+        # QADFIX55 (QAD 2026-11-30 case 6.2, grave): «وفيه كتاب يعرضها من وجهة نظر أصحابها مو ينتقدها؟» — the angle is no subject (topics
+        # _STOP); among the books on the subject kept from before, those whose record shows a proponent's book come first and a critique last
+        candidates = sorted(candidates, key=lambda c: chat_rules.angle_rank55(c[0]))
+        it["angle55"] = [c[0]["book_id"] for c in candidates if chat_rules.angle_rank55(c[0]) == 2]
+    if topic_nothing and not _more_only and _q24_before_strict and not author_only and not similar_author and not asked_books:
+        # QADFIX55 (guard A; QAD 2026-11-30 case 45.1, grave — the QADFIX25 2.1 / QADFIX52 35.3 / QADFIX54 49.1 family's return): the rule
+        # «a subject found in no book never empties the candidates while a concrete wish holds» lived inside the subject filter, for the
+        # wishes it listed (copy language, price, kind, prize, country, a woman author) and for grown-up readers only, so each new wish that
+        # stood beside a bad subject («صفحتين» from «القصة صفحة أو صفحتين»: the form «قصص قصيرة» and the length) emptied the answer again.
+        # Checked once here, after every search path: when the books before the subject's filter keep any concrete wish — a kind of book
+        # beyond the bare «رواية / كتاب» (short stories, poetry, a field), a subgenre, the copy or original language, a price, a page limit,
+        # the reader's age, the author's country or gender, a prize — they are offered as what they are and the reply first says none is
+        # about the subject («رواية عن أكتوبر» with nothing else said still gets «ما لقينا» and a question, Ibrahim 2026-10-13)
+        _kinds55 = {g for g in set(prefs.get("genres") or ()) | set((it.get("prefs") or {}).get("genres") or ()) if g and g not in ("رواية", "كتاب")}
+        _concrete55 = [k for k, v in (("kind", _kinds55), ("subgenre", prefs.get("subgenres")), ("copy", edition), ("price", price_max),
+                                      ("pages", pages_max or pages_min), ("original", prefs.get("original_languages") or prefs.get("translated")),
+                                      ("age", reader_age is not None and pprefs.get("audience") in ("children", "young_adult")),
+                                      ("country", country and not country_missing), ("prize", prefs.get("awards")),
+                                      ("women", any(women_wish(_tw55, _ttl35) for _tw55 in user_messages[-3:])),
+                                      ("very_short", chat_rules.very_short55(user_messages[-1]))) if v]
+        if _concrete55:
+            candidates = list(_q24_before_strict)
+            topic_nothing = False
+            q7["subject_kept52"] = list(topic_phrases)
+            it["subject_kept52"] = list(topic_phrases)
+            it["kept55"] = _concrete55
+    if (pages_max or pages_min) and not pages_missing and candidates and not asked_books and not author_only:
+        # QADFIX54 (QAD 2026-11-29 case 47.1, the page family): «رواية ألف صفحة وأكثر» — a 114-page novel rode along from another path while
+        # the guidance says every book in facts is within the limit: the page limit the visitor set holds for every candidate (as the price)
+        def _pg54(b, _hi=pages_max, _lo=pages_min):
+            n = b.get("page_count") or 0
+            return n > 0 and (not _hi or n <= _hi) and (not _lo or n >= _lo)
+        _pk54 = [c for c in candidates if _pg54(c[0])]
+        if _pk54:
+            candidates = _pk54
+        _npg54 = chat_rules.pages_about54(user_messages) if not order_by else None
+        if _npg54:
+            # QADFIX54 (case 12.1; QADFIX53 20.2 partly): «رواية تاريخية عدد صفحاتها تقريبا ٤٠٠» → 376 / 436 first while 396 / 397 are in
+            # stock — «about N pages» brings the books nearest to N first (the ones the request found first among equals)
+            _have_pg = {c[0]["book_id"]: c for c in candidates}
+            _near_pg = sorted({b["book_id"]: b for b in list(pool) + [c[0] for c in candidates]
+                               if is_available(b) and _pg54(b) and all(h(b) for h in hard) and b["book_id"] not in shown}.values(),
+                              key=lambda b: (abs((b.get("page_count") or 0) - _npg54), b["book_id"] not in _have_pg, b["book_id"]))
+            if _near_pg:
+                _why_pg = [f"about {_npg54} pages, as you asked" if language == "en" else f"عدد صفحاته قريب من {fmt_num(_npg54)} كما طلبت"]
+                _top_pg = [_have_pg.get(b["book_id"]) or (b, reason_text(_why_pg, language), "direct") for b in _near_pg[:4]]
+                candidates = _top_pg + [c for c in candidates if c[0]["book_id"] not in {b["book_id"] for b in _near_pg[:4]}]
+                it["near_pages54"] = [_npg54, [b["book_id"] for b in _near_pg[:4]]]
 
+    if candidates and not asked_books and edition and not author_only:
+        # QADFIX56 (QAD 2026-12-01 case 41.2, medium): "he doesn't read English well, anything in Arabic?" → BRZRKR in English: the copy
+        # language the visitor asks for holds for every candidate, whatever path brought it (as the price and the page limit)
+        _ed56 = [c for c in candidates if ((c[0].get("language") or "ar").strip() or "ar") == edition]
+        if _ed56 and len(_ed56) < len(candidates):
+            it["edition_held56"] = [c[0]["book_id"] for c in candidates if c not in _ed56]
+            candidates = _ed56
+    _ra56 = _age28 or reader_age
+    if candidates and not asked_books and _ra56 is not None and 12 <= _ra56 <= 17:
+        # (case 41.2: a 17+ book for a boy of 16) a book whose own record sets a minimum age above the teenager's is not offered him
+        _ag56 = [c for c in candidates if not (c[0].get("age_min") is not None and c[0]["age_min"] > _ra56)]
+        if len(_ag56) < len(candidates):
+            it["age_held56"] = [c[0]["book_id"] for c in candidates if c not in _ag56]
+            candidates = _ag56
     if it.get("title_words32") and not order_by:
         # QADFIX32 #5 (QAD 2026-11-09 case 28.1; replay fresh «فيها كلمة حرير وكلمة غزالة»): the book whose title holds every word the
         # visitor remembers is the book asked for, whatever the subject search found on one of the words («طريق الحرير») or a loose
@@ -10697,6 +14825,16 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
             return
         if adult_reader and not author_only and match != "asked" and book.get("genre") in CHILD_GENRES:
             return   # a grown-up reader: no children's / YA book from any path (related, shown, likeness …)
+        if book["book_id"] in (it.get("read_after54") or ()):
+            return   # QADFIX54 (case 30.2): the book he has just read, never a card for what comes next
+        if ((pages_max or pages_min) and not pages_missing and not author_only and match not in ("asked", "shown")
+                and not asked_books and not it.get("about_shown")):
+            _n54 = book.get("page_count") or 0
+            if not _n54 or (pages_max and _n54 > pages_max) or (pages_min and _n54 < pages_min):
+                return   # QADFIX54 (case 47.1): a 114-page novel by the same author rode along under «ألف صفحة وأكثر»
+        if (price_max and not price_missing and not author_only and match not in ("asked", "shown") and not asked_books
+                and not it.get("about_shown") and not (book.get("price") and 0 < book["price"] <= price_max)):
+            return   # QADFIX54 (case 5.2): the price the visitor set holds for the books of every path
         seen.add(book["book_id"])
         facts.append(book_fact(book, cards.get(book["book_id"]), why, language))
         reason_by_id[book["book_id"]] = (why, match)
@@ -10744,6 +14882,11 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                     for b in match_titles([_mt], all_books)}
     _cmp_ids -= _example_ids
     _like_ids -= _example_ids
+    if it.get("liked57_t"):
+        # QADFIX57 (cases 11.1 / 46.1): the book he has read and liked is the model of the books wanted (its similar books first), never a card
+        it["liked57"] = sorted(set(it.get("liked57") or ()) | {b["book_id"] for b in asked_books})
+        _cmp_ids |= set(it["liked57"])
+        _like_ids |= set(it["liked57"])
     # QADFIX15 (Codex/AGY audit 2026-10-23, case 4.2): a book the visitor rules out («دون كيخوته إسبانية مو من أمريكا
     # اللاتينية!»), read by the model in any wording (relation rejected), is never a card nor an example; its facts stay so
     # the reply can say why
@@ -10926,7 +15069,34 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                             _n += 1
             # QADFIX16 (QAD 2026-10-24, case 8.2): "similar but by an Iranian author" — the books chosen for the likeness keep
             # the visitor's hard wishes too (the authors' country, publisher, years)
+            if _from_there1118 is not None:
+                # DECIDE1118 (Ibrahim «نعم» 2026-11-18 on QADFIX40 (b); replay of QAD 2026-11-15 case 25.2 «أبي رواية لكاتب كويتي قريبة
+                # منها»): the books like it by authors from elsewhere are kept for AFTER the country's authors' books, said as such
+                _ref_other1118 += [(x[0], ref) for x in found if not _from_there1118(x[0]) and is_available(x[0])
+                                   and all(h(x[0]) for h in hard if h is not _from_there1118) and chat_rules.same_form_as(_ref_fiction, x[0])
+                                   and x[0]["book_id"] not in {b["book_id"] for b, _r in _ref_other1118}]
             found = [x for x in found if all(h(x[0]) for h in hard) and chat_rules.same_form_as(_ref_fiction, x[0])]
+            _ok52 = outside_kinds52(outside) if (outside and not in_stock) else set()
+            if _ok52 and ref.get("relation") in (None, "", "same_book", "similar", "example"):
+                # QADFIX52 (QAD 2026-11-27 case 36.2, medium): «طيب شي يشبهه للمراهقين بالعربي؟» after Harry Potter (not in stock) → a detective
+                # story and an adult crime novel the code dropped, while «أمير الضباب» (fantasy, 12+) is in stock: the kind the missing book's
+                # outside record names (Fantasy, Magic …) is the likeness first — our books of that kind, for this reader, come first
+                _kp52 = {"subgenres": sorted(_ok52)}
+                _fk52 = [x for x in found if matching_subgenres(x[0], _kp52, card=cards.get(x[0]["book_id"]))]
+                if len(_fk52) < 3:
+                    _got52 = {x[0]["book_id"] for x in found}
+                    _more52 = [all_books[i] for i in sorted(_ref_suitable) if i in all_books and i not in _got52 and is_available(all_books[i])
+                               and chat_rules.same_form_as(_ref_fiction, all_books[i]) and all(h(all_books[i]) for h in hard)
+                               and normalize(all_books[i]["title"]) != normalize(ref["title"])
+                               and matching_subgenres(all_books[i], _kp52, card=cards.get(i))]
+                    _more52.sort(key=lambda b: (((b.get("language") or "ar") == "en") != (language == "en"),
+                                                -(b.get("goodreads_ratings_count") or 0), b["book_id"]))
+                    _fk52 += [(b, (f"Of the same kind as «{ref['title']}»" if language == "en" else f"من نوع «{ref['title']}» نفسه"), "reference")
+                              for b in _more52[:4 - len(_fk52)]]
+                if _fk52:
+                    _fki52 = {id(x) for x in _fk52}
+                    found = _fk52 + [x for x in found if id(x) not in _fki52]
+                    it["like_kind52"] = sorted(_ok52)
             if not in_stock and ref.get("relation") in (None, "", "same_book", "similar", "example"):
                 # QADFIX36 #3 (Ibrahim «نعم», inbox 2026-11-11 item 29): the place the missing book's outside record (or the visitor's
                 # words, or the model's themes for it) names — its books in stock about that place come first, the visitor's
@@ -11020,6 +15190,22 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         for b in [b for b in pool if is_available(b)][:6]:
             add(b, (f"By an author from {_cn}" if language == "en" else f"لمؤلف من {_cn}"), "direct")
             _ref_country_books.append(b["book_id"])
+    _other_ids1118 = []
+    if _ref_other1118 and ref_notes and country and not country_missing:
+        # DECIDE1118 (QADFIX40 (b)): after the country's authors' books, at most two of the books like it by authors from elsewhere
+        _cn18 = "، ".join(country[1][:3])
+        _have18 = {f["id"] for f in facts}
+        for b, ref in _ref_other1118:
+            if len(_other_ids1118) >= 2:
+                break
+            if b["book_id"] in _have18:
+                continue
+            add(b, (f"Like «{ref['title']}», but its author is not from {_cn18}" if language == "en"
+                    else f"قريب من «{ref['title']}»، لكن كاتبه ليس من {_cn18}"), "reference")
+            if b["book_id"] in {f["id"] for f in facts}:
+                _other_ids1118.append(b["book_id"])
+        if _other_ids1118:
+            it["country_first1118"] = {"country": list(country[1][:3]), "others": list(_other_ids1118)}
     # «أبغى كتاب يشبه اخلع حذائك» (Ibrahim 2026-10-11): a likeness request never gets random «for variety»
     # fillers; and when the book could not be described or matched and the visitor said nothing else to
     # search by, no book is shown at all and the visitor is asked what they liked in it.
@@ -11190,6 +15376,13 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                     _sim.append(r)
                 else:
                     _rest.append(r)
+            # QADFIX47 (Ibrahim 2026-11-22, «نفس الشعور لرواية 1984»): the similar ones (one per series, its earliest part, as above) by
+            # strength, and at equal strength the work written closest in time to the one named («عالم جديد شجاع» 1932 before «حكاية
+            # الجارية» 1985 for 1984, 1949)
+            _fy47 = first_published(all_books.get(_fid) or {})
+            if _fy47:
+                _sim.sort(key=lambda r: (-(r.get("confidence") or 0),
+                                         abs((first_published(all_books.get(r["target_book_id"]) or {}) or 9999) - _fy47)))
             _order = {"series_next": 0, "same_author": 1}
             _others = sorted([r for r in _rest if r["relation_type"] in _order], key=lambda r: _order[r["relation_type"]])
             _authors = [r for r in _others if r["relation_type"] == "same_author"]
@@ -11220,6 +15413,9 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                 _y, (_lo, _hi) = year_for_new(t), pub_years
                 if _y is None or (_lo and _y < _lo) or (_hi and _y > _hi):
                     continue   # «روايات صدرت مؤخرًا»: not the same author's book of 2015 beside them (2026-10-13)
+            if (pages_max or pages_min) and not pages_missing and not (
+                    (t.get("page_count") or 0) > 0 and (not pages_max or t["page_count"] <= pages_max) and (not pages_min or t["page_count"] >= pages_min)):
+                continue   # QADFIX56 (case 3.3): «تحت الثلاث مية» — not «البريق» (670) beside them as a related book; the guidance says all are within
             label = relations.TYPES_AR.get(r["relation_type"], "")
             listed.append({"id": t["book_id"], "title": t["title"], "relation": label, "reason": r["reason_ar"]})
             if len(listed) <= (4 if f["id"] in _like_work else 2):   # QADFIX13 #1: the like-books are the answer
@@ -11242,10 +15438,23 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     # are here, the books shown earlier for another reason («الفهد» for an old «مسلسل» wish) are not brought back beside them
     # (the model gave «الفهد»'s series to «صديقتي المذهلة»)
     _asked_here = it.get("intent") == "about_book" and any(_m == "asked" for _w, _m in reason_by_id.values())
+    # QADFIX50 (QAD 2026-11-25 case 37.3, replay): «وبنتي الصغيرة اللي بالروضة؟ ابي لها قصة أميرات بالعربي» after her brother's turn → «ما
+    # لقيت»: the book shown for HER earlier («الأميرة الميتة والعمالقة السبعة», no recorded age) is no jump of age — it was shown for this age
+    _shown_age50 = {}
+    if _age_jump:
+        _um50 = []
+        for _m50 in messages:
+            if isinstance(_m50, dict) and _m50.get("role") == "user":
+                _um50.append(str(_m50.get("content") or ""))
+            elif isinstance(_m50, dict) and _m50.get("role") == "assistant" and _um50:
+                _a50 = chat_rules.reader_person(list(_um50))[1]
+                for _b50 in _m50.get("book_ids") or []:
+                    _shown_age50[_b50] = _a50
     for i in ([] if missing_title or _asked_here or it.get("whole_series_found") else shown[-4:]):
         if topic_strict and not _fits_topic(i):
             continue
-        if _age_jump and pprefs.get("audience") == "children" and age_fit(all_books[i], _age_now) != 1:
+        if (_age_jump and pprefs.get("audience") == "children" and age_fit(all_books[i], _age_now) != 1
+                and not (_shown_age50.get(i) is not None and abs(_shown_age50[i] - _age_now) <= 1)):
             continue
         if hard and not all(h(all_books[i]) for h in hard):
             continue   # a book shown before that breaks a wish now in force («لشعراء خليجيين») is not offered again (QADFIX6)
@@ -11272,6 +15481,72 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         "smalltalk": "رد بلطف في جملة، ثم اسأله عن مزاجه أو نوع القراءة اللي يبغاها.",
         "off_topic": "الكلام خارج القراءة: اعتذر بلطف في جملة وارجع لسؤاله عن الكتب. لا تعرض كتبًا.",
     })[it["intent"]]
+    if it.get("famous48") and any(f["id"] in it["famous48"] for f in facts):
+        # QADFIX48 (case 20.2): «وش اشهر رواية له؟»
+        _fm48 = "، ".join("«" + all_books[i]["title"] + "»" for i in it["famous48"] if i in all_books)
+        guidance += (f" The visitor asks for the author's best-known work: answer from what is generally known about his works (rule 2) which"
+                     f" is the best known; of his books here, the most read (Goodreads ratings) are {_fm48}. Name the best-known one if it is"
+                     " in facts, never answer that you cannot tell."
+                     if language == "en" else
+                     f" الزائر يسأل عن أشهر أعمال المؤلف: أجب من المعروف عمومًا عن أعماله (القاعدة 2) أيها الأشهر؛ والأكثر قراءةً من كتبه"
+                     f" عندنا (عدد تقييمات Goodreads): {_fm48}. سمِّ الأشهر إن كان في facts، ولا تقل إنك ما تقدر تحدد.")
+    if it.get("qalta49"):
+        guidance += (" The poetry duel (القلطة / المحاورة) is Nabati poetry: no record of ours names the duel itself, so the books in facts are"
+                     " Nabati poetry; say so plainly, and present only those whose facts show Nabati or popular poetry."
+                     if language == "en" else
+                     " شعر القلطة / المحاورة من الشعر النبطي: ما في سجلاتنا كتاب يسمّي المحاورة نفسها، وكتب facts من الشعر النبطي؛ قل ذلك بوضوح،"
+                     " واعرض فقط اللي تبيّن معلوماته أنه شعر نبطي أو شعبي.")
+    if it.get("famous_none49") and facts:
+        guidance += (" The visitor asks for the author's best-known work: answer from what is generally known about his works (rule 2) which"
+                     " of his books in facts is the best known and name it plainly; never say you have no ranking or cannot tell."
+                     if language == "en" else
+                     " الزائر يسأل عن أشهر أعمال المؤلف: أجب من المعروف عمومًا عن أعماله (القاعدة 2) أيّ كتبه في facts هو الأشهر وسمّه بوضوح؛"
+                     " لا تقل إنه ما عندك ترتيب موثّق ولا إنك ما تقدر تحدد.")
+    if author_only and author_names and _AUTHOR_COUNT49.search(" " + " ".join(normalize(re.sub(r"[؟?!.،,]", " ", user_messages[-1])).lower().split()) + " "):
+        # QADFIX49 (QAD 2026-11-24 case 9.1, minor): «ماركيز الكولومبي، كم كتاب له موجود؟» → «ما أقدر أحدد العدد» with 18 of his titles in
+        # stock: the count of his works in stock (one copy per work), like a publisher's count
+        _aw49 = {(chat_rules.title_key(b.get("title") or ""), author_flow.display(b.get("author"))) for b in all_books.values()
+                 if is_available(b) and b.get("author") in author_names}
+        guidance += (f" In stock now by this author: {len(_aw49)} titles (one copy per work). When asked how many, answer with this number;"
+                     " facts hold only some of them: never say you cannot tell the number."
+                     if language == "en" else
+                     f" المتوفر عندنا الآن لهذا المؤلف: {fmt_num(len(_aw49))} عنوانًا (نسخة واحدة لكل عمل). إذا سأل كم، فأجب بهذا العدد؛"
+                     " وكتب facts بعضها فقط: لا تقل إنك ما تقدر تحدد العدد.")
+        it["author_count49"] = len(_aw49)
+    if it.get("collective49"):
+        # QADFIX49 (cases 33.1–33.2): «الثلاثية» read from its parts in our series records
+        _c49 = it["collective49"]
+        _cp49 = [all_books[i] for i in _c49["ids"] if i in all_books]
+        _ca49 = author_flow.display(_cp49[0].get("author")) if _cp49 else ""
+        _cpt49 = "، ".join(f"«{b['title']}» ({b.get('series_position') or n + 1})" for n, b in enumerate(_cp49))
+        guidance += (f" «{_c49['said']}» here is «{_c49['series']}» by {_ca49}: one work in {len(_cp49)} parts, all in stock, in order {_cpt49}."
+                     " Speak of it as that one work (never another book whose title has the same word), say its parts are in stock, and"
+                     " start with part 1."
+                     if language == "en" else
+                     f" «{_c49['said']}» هنا هي «{_c49['series']}» لـ{_ca49}: عمل واحد من {fmt_num(len(_cp49))} أجزاء، كلها متوفرة، بالترتيب: {_cpt49}."
+                     " تكلّم عنها كعمل واحد (لا تقدّم كتابًا آخر في عنوانه نفس الكلمة)، وقل إن أجزاءها متوفرة، وابدأ بالجزء الأول.")
+    if it.get("avoid_lifted49"):
+        # QADFIX49 (case 6.3): the named author's books, though they hold what was refused earlier
+        _al49, _ah49 = it["avoid_lifted49"]
+        _alab49 = ", ".join((SENSITIVE_LABELS_EN if language == "en" else SENSITIVE_LABELS).get(a, a) for a in _al49)
+        _aht49 = "، ".join(dict.fromkeys("«" + all_books[i]["title"] + "»" for i in _ah49[:8] if i in all_books))
+        guidance += (f" The visitor asked for this author's books by name. Earlier he did not want {_alab49}; our records say his books here"
+                     f" hold it ({_aht49}). Show them (they are in stock — never say you cannot tell what we have of him), and say plainly"
+                     f" that they contain {_alab49}, so he can choose."
+                     if language == "en" else
+                     f" الزائر طلب كتب هذا المؤلف بالاسم. وقبل قال إنه ما يبغى {_alab49}، وسجلاتنا تقول إن كتبه عندنا فيها ذلك ({_aht49})."
+                     f" اعرضها (هي متوفرة — لا تقل إنك ما تقدر تؤكد وش عندنا له)، وقل بوضوح إن فيها {_alab49} عشان يختار.")
+    if it.get("work_parts48"):
+        # QADFIX48 (case 3.1): the work asked for is here only as parts under their own titles
+        _wp48 = it["work_parts48"]
+        _wpt48 = "، ".join("«" + all_books[i]["title"] + "»" for i in _wp48["ids"] if i in all_books)
+        guidance += (f" «{_wp48['title']}» is not in stock as one complete work under that title; what we have are parts of it published"
+                     f" separately under their own titles: {_wpt48}. Say this plainly (never «I can't confirm» or «the staff will check»),"
+                     " name the parts with what each covers from facts, and that a complete set is not in stock."
+                     if language == "en" else
+                     f" «{_wp48['title']}» ما هو عندنا عملًا كاملًا بهذا العنوان؛ المتوفر منه أجزاء صدرت منفصلة بعناوينها: {_wpt48}."
+                     " قل هذا بوضوح (لا تقل «ما أقدر أؤكد» ولا «موظف المكتبة يتحقق»)، واذكر الأجزاء وما يتناوله كل جزء من facts، وإن العمل"
+                     " الكامل بكل مجلداته غير متوفر.")
     if guidance_extra_en:
         guidance += (" Few Arabic copies fit this wish; the English copies in facts that fit may be offered — say each is in English."
                      if language == "en" else " النسخ العربية المناسبة لهذا الطلب قليلة؛ لك أن تعرض النسخ الإنجليزية المناسبة في facts وتقول إنها بالإنجليزية.")
@@ -11283,6 +15558,18 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         guidance += (f" Our author record: {_arec['name_ar']} — country: {_arec['origin'].strip()}. If asked where the author is from, answer with it."
                      if language == "en" else
                      f" سجل المؤلف عندنا: {_arec['name_ar']} — البلد: {_arec['origin'].strip()}. إذا سُئلت عن جنسيته أو بلده فأجب منه.")
+    if (author_only and it.get("intent") == "about_book" and it.get("mentioned_titles") and not asked_books and author_names
+            and not order_by):
+        # QADFIX53 (QAD 2026-11-28 case 29.1, minor): «عبده خال له رواية جديدة اسمها «نوافذ الرماد»، وصلتكم؟» → «ما أقدر أؤكد إذا وصلت»: no
+        # book of that author in our whole catalog (in stock or not) bears that title — said plainly, his books in stock offered
+        _his53 = {i: b for i, b in all_books.items() if b.get("author") in author_names}
+        _t53 = [t for t in it["mentioned_titles"][:2] if t and not match_titles([t], _his53, max_rank=1.5)]
+        if _his53 and _t53:
+            guidance += ((f" «{_t53[0]}» is not in our catalogue at all among this author's books (in stock or not): say plainly it is not in our"
+                          " records (never «I can't confirm whether it arrived»), then offer his books in facts.") if language == "en" else
+                         (f" «{_t53[0]}» غير موجود في سجلاتنا أصلًا بين كتب هذا المؤلف (لا متوفرًا ولا غير متوفر): قل بوضوح إنه غير موجود في"
+                          " سجلاتنا (لا تقل «ما أقدر أؤكد إذا وصل»)، ثم اعرض كتبه المتوفرة في facts."))
+            it["title_absent53"] = _t53[0]
     if it.get("author_question"):
         guidance += (f" The visitor asked a question about the author {it['author_question']} (e.g. what he writes, whether he is a poet):"
                      " answer it first from facts only — say what kind of books we have by him here; if facts do not show what was asked"
@@ -11298,6 +15585,17 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                      if language == "en" else
                      " الزائر يبغى تاريخًا غير ممل: اقترح من facts كتب تاريخ بأسلوب ممتع وأيضًا روايات تاريخية"
                      " (الرواية التاريخية تحكي التاريخ بقصة)؛ وقل أيها كتاب تاريخ وأيها رواية.")
+    if it.get("era52"):
+        # QADFIX52 (cases 35.3–35.4): the time of the story, said relatively, is no subject
+        _old52 = "old" in it["era52"].values()
+        guidance += ((" The visitor describes when the story happens (" + ("an older, distant time" if _old52 else "a more recent period") + "):"
+                      " that is no subject — do not say you found no book about it. We do not record each novel's period: name a book's period"
+                      " only from its summary or keywords in facts, never invent one, and put first the ones whose facts show "
+                      + ("the older times." if _old52 else "the more recent period."))
+                     if language == "en" else
+                     (" الزائر يصف زمن أحداث الرواية (" + ("زمن قديم بعيد" if _old52 else "فترة أقرب") + "): هذا ليس موضوعًا، فلا تقل إنك ما لقيت كتابًا"
+                      " عنه. ما نسجّل زمن أحداث كل رواية: اذكر زمن أحداث الكتاب فقط إن كان في نبذته أو كلماته المفتاحية في facts، ولا تخترعه، وقدّم"
+                      " الكتب اللي تُظهر facts أنها " + ("في الأزمنة الأقدم." if _old52 else "في الفترة الأقرب.")))
     if (streak >= 2 or skip_questions) and it["intent"] in ("clarify", "smalltalk"):
         guidance = ("You have asked enough questions: recommend 2 to 4 available books from facts with a brief reason for each."
                     if language == "en" else "سألت أسئلة كافية: اقترح الآن من 2 إلى 4 كتب متوفرة من facts مع سبب قصير لكل كتاب.")
@@ -11319,13 +15617,61 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                     if language == "en" else
                     f"ما لقينا بين كتبنا المتوفرة كتابًا عن «{named}» ولا قريبًا منه: قل ذلك بصراحة في جملة، ولا تعرض أي كتاب"
                     " (show_book_ids فارغة)، واسأله سؤالًا واحدًا يوضح وش يقصد بالضبط أو وش يقبل بداله.")
+    if it.get("era_poet55") and not topic_nothing:
+        _ep55g = {"عباسي": ("العباسي", "Abbasid"), "جاهلي": ("الجاهلي", "pre-Islamic"), "اموي": ("الأموي", "Umayyad"),
+                  "اندلسي": ("الأندلسي", "Andalusian")}.get(it["era_poet55"][0], ("", ""))
+        guidance += ((f" Our records keep no poet's era: the first books in facts are by (or about) well-known poets of the {_ep55g[1]} era —"
+                      " say whose poetry each is and that he is of that era (general knowledge); a book about a poet is not his diwan.")
+                     if language == "en" else
+                     (f" ما نسجّل عصر الشاعر في سجلاتنا: أول كتب facts لشعراء معروفين من العصر {_ep55g[0]} أو عنهم — قل لمن شعر كل كتاب وإنه"
+                      " من ذلك العصر (معرفة عامة)، والكتاب اللي عن الشاعر ليس ديوانه."))
+    if it.get("heritage56") and not topic_nothing:
+        # QADFIX56 (case 11.1): the Arab heritage's physicians / scientists / philosophers
+        guidance += ((" He asks about figures of the Arab / Muslim heritage: our records keep no person's era, so the first books in facts are by"
+                      " or about well-known figures of it (their name is in the title or author) — say who each is about (from its facts) and"
+                      " what it is (a novel is a novel); if a person he named has no book here, say that first. A modern book where the"
+                      " word only appears is not about them: never present it so.") if language == "en" else
+                     (" يسأل عن أعلام من التراث العربي والإسلامي: ما نسجّل عصر الأشخاص، فأول كتب facts عن أعلام معروفين منه أو بقلمهم (اسمهم في"
+                      " العنوان أو المؤلف) — قل عن مين كل كتاب وما هو (الرواية رواية) من معلوماته، وإذا كان شخص سمّاه ما له كتاب عندنا فقل"
+                      " ذلك أولًا. والكتاب الحديث اللي تَرِد فيه الكلمة فقط ليس عنهم: لا تقدّمه على أنه عنهم."))
+    if it.get("angle56") and it.get("angle_side56") and not topic_nothing:
+        # QADFIX56 (case 6.1, the replay: deepseek passed over «أطلس متململًا» first in facts): the books whose record takes the side asked, by name
+        _as56 = "، ".join(f"«{all_books[i]['title']}»" for i in it["angle_side56"] if i in all_books)
+        if it["angle56"] == "con":
+            guidance += ((f" He wants a book that criticises the idea: {_as56} — their summaries show it; offer them first.") if language == "en" else
+                         (f" يبغى كتابًا ينتقد الفكرة: {_as56} — نبذتها تقول ذلك؛ قدّمها أولًا."))
+        else:
+            guidance += ((f" {_as56}: their summaries show they take the idea's side — offer them first, whatever their kind (a novel of ideas is"
+                          " said to be a novel).") if language == "en" else
+                         (f" {_as56}: نبذتها تقول إنها تنحاز للفكرة — قدّمها أولًا أيًّا كان نوعها (الرواية اللي تعرض الفكرة قل إنها رواية)."))
+    if it.get("angle56") == "con":
+        pass   # (a critique asked: the proponents' wording below is not for him)
+    elif "angle55" in it and not topic_nothing:
+        # QADFIX55 (case 6.2): the subject as its own people present it
+        guidance += ((" The visitor wants the subject presented by its own proponents, not a critique of it: offer first the books whose facts show"
+                      " they were written by its advocates or present it sympathetically; a book whose summary says it criticises the subject"
+                      " may be offered only after them, said plainly to be a critique.")
+                     if language == "en" else
+                     (" الزائر يبغى الفكرة كما يعرضها أصحابها لا كتابًا ينتقدها: قدّم أولًا الكتب اللي توضّح facts أن كاتبها من أصحاب الفكرة أو"
+                      " يعرضها بتعاطف، والكتاب اللي نبذته تقول إنه ينتقدها لا تعرضه إلا بعدها وقل بوضوح إنه نقد لها."))
+    if q7.get("subject_kept52") and not topic_nothing:
+        # QADFIX52 (cases 35.3–35.4): the books that keep the rest of the wish, the subject found nowhere
+        _sk52 = "، ".join(q7["subject_kept52"])
+        guidance += ((f" None of our available books is about «{', '.join(q7['subject_kept52'])}»: say so first in one short sentence, then"
+                      " offer the books in facts for what they are (they keep the rest of the request: its kind, language or price), never as"
+                      " being about it.")
+                     if language == "en" else
+                     f" ما لقينا بين كتبنا المتوفرة كتابًا عن «{_sk52}»: قل ذلك أولًا في جملة قصيرة، ثم اعرض كتب facts على حقيقتها (تطابق باقي"
+                     " طلبه: النوع أو اللغة أو السعر)، لا على أنها عنه.")
     if q7.get("within_kind"):
         # QADFIX24 (case 46.1): the field's books for the young reader, the side of it asked for not found
         _wk_t, _wk_g = q7["within_kind"]
-        guidance += ((f" None of our books is about «{', '.join(_wk_t)}» in particular: say so in one short sentence, then offer the"
+        # QADFIX57 (case 2.1): with the person's own book found on the adult shelf (kid_person55), the «none» is of the books for his age only
+        _kp57 = bool(it.get("kid_person55"))
+        guidance += ((f" None of our books {'for the reader' + chr(39) + 's age ' if _kp57 else ''}is about «{', '.join(_wk_t)}» in particular: say so in one short sentence, then offer the"
                       f" {', '.join(_wk_g)} books in facts that suit the reader's age (each with its age range when facts give it).")
                      if language == "en" else
-                     (f" ما لقينا كتابًا عن «{'، '.join(_wk_t)}» تحديدًا: قل ذلك في جملة قصيرة، ثم اعرض كتب «{'، '.join(_wk_g)}»"
+                     (f" ما لقينا {'بين كتب عمره ' if _kp57 else ''}كتابًا عن «{'، '.join(_wk_t)}» تحديدًا: قل ذلك في جملة قصيرة، ثم اعرض كتب «{'، '.join(_wk_g)}»"
                       " اللي في facts وتناسب عمر القارئ (واذكر العمر المناسب لكل كتاب إذا كان في facts). لا تقل إنه ما عندنا شي قريب."))
     if q7.get("small_other1115"):
         # DECIDE1115 (QADFIX38 (a) «ب»): a small child, nothing on the subject for her age: say so, then two picture books for her age
@@ -11397,7 +15743,7 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         guidance += ((" The visitor wants books LIKE «" + "», «".join(_like_named) + "», not that work itself: never offer it or another part of it as an answer.")
                      if language == "en" else
                      (" الزائر يبي كتبًا **مثل** «" + "»، «".join(_like_named) + "» لا العمل نفسه: لا تعرضه ولا جزءًا آخر منه كإجابة."))
-    for _mt, _by, _his_t in _title_authors:
+    for _mt, _by, _his_t, _other43 in _title_authors:
         # QADFIX23 (case 37): «المسخ لكافكا» — the copy under that title is someone else's; his books are in facts
         # QADFIX30 (QAD 2026-11-07 case 22.1, minor): «ابنة الحارس الأخير» لعلوان (a title no one knows) → «نفسها غير متوفرة عندنا الآن», as
         # if it existed: a title the interpreter does not know as a real book is «no book of that title here», not «not in stock now»
@@ -11411,14 +15757,15 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
             _known30 = any(chat_rules.title_skeleton(b.get("title") or "") == _sk34 for b in all_books.values())
         _miss_en30 = (f"«{_mt}» itself is not in stock now" if _known30 else f"we have no book titled «{_mt}» (do not say it is out of stock)")
         _miss_ar30 = (f"«{_mt}» نفسه غير متوفر عندنا الآن" if _known30 else f"ما عندنا كتاب بعنوان «{_mt}» (لا تقل إنه غير متوفر الآن)")
-        guidance += ((f" The visitor asked for «{_mt}» by {_by}. A book of ours with a similar title is by someone else and is not it."
-                      f" facts hold {_by}'s books in stock ({', '.join('«' + x + '»' for x in _his_t)}): if one of them is this very work"
+        # QADFIX43 (case 5.1): «لمؤلف آخر» only when a copy of a similar title by someone else was found (none was: no such sentence)
+        guidance += ((f" The visitor asked for «{_mt}» by {_by}." + (" A book of ours with a similar title is by someone else and is not it." if _other43 else "")
+                      + f" facts hold {_by}'s books in stock ({', '.join('«' + x + '»' for x in _his_t)}): if one of them is this very work"
                       f" under another (translated) title — judge by its title and summary — say plainly that we have it under that title."
                       f" Never call his book unavailable when it is in facts. If none of them is it, say first that {_miss_en30},"
                       f" then offer these books of his as the alternative (QADFIX24, replay of case 25.1).")
                      if language == "en" else
-                     (f" الزائر طلب «{_mt}» لـ{_by}. الكتاب اللي عندنا بعنوان قريب منه لمؤلف آخر وليس هو."
-                      f" في facts كتب {_by} المتوفرة ({'، '.join('«' + x + '»' for x in _his_t)}): إذا كان أحدها هو العمل نفسه بعنوان"
+                     (f" الزائر طلب «{_mt}» لـ{_by}." + (" الكتاب اللي عندنا بعنوان قريب منه لمؤلف آخر وليس هو." if _other43 else "")
+                      + f" في facts كتب {_by} المتوفرة ({'، '.join('«' + x + '»' for x in _his_t)}): إذا كان أحدها هو العمل نفسه بعنوان"
                       f" آخر (ترجمة أخرى) — احكم من عنوانه ونبذته — فقل بوضوح إنه عندنا بهذا العنوان. لا تقل عن كتاب له في facts إنه غير متوفر."
                       f" وإذا ما كان أحدها هو، فقل أولًا: {_miss_ar30}، ثم اعرض كتب {_by} هذه بديلًا، ولا تحيله للموظف."))
     if _about_books:
@@ -11491,7 +15838,30 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                       " يضم أجزاءها (نبذته في facts تذكرها)" + (f"، ومنها {'، '.join('«' + p + '»' for p in _pt27)}" if _pt27 else "")
                       + ". قل ذلك أولًا: الجزء اللي يسأل عنه داخل هذا المجلد نفسه، ولا تقل إن هذا الجزء غير متوفر ولا إن ما عندنا جزء"
                       " مسجّل. وأي كتاب بعنوان قريب لمؤلف آخر ليس هو الجزء المقصود: لا تقدّمه على أنه هو."))
-    if part_book:
+    if part_book and it.get("series_first50"):
+        _s50 = it["series_first50"]
+        _st = ("available" if is_available(part_book) else "not in stock now") if language == "en" else ("متوفر" if is_available(part_book) else "غير متوفر الآن")
+        _by50 = ((f"by the year it first came out, {_s50['year']}" if _s50.get("by") == "year" else "part 1 in our records")
+                 if language == "en" else (f"بسنة صدوره الأولى {_s50['year']}" if _s50.get("by") == "year" else "الجزء 1 في سجلاتنا"))
+        guidance += ((f" The visitor asks for the first book of the series «{_s50['series']}»: it is «{part_book['title']}» ({_by50}; in facts, {_st})."
+                      " Answer with it plainly — never «I have no sure details» — and never name a part from your own knowledge.")
+                     if language == "en" else
+                     f" الزائر يسأل عن أول كتاب من سلسلة «{_s50['series']}»: هو «{part_book['title']}» ({_by50}؛ موجود في facts، {_st})."
+                     " أجب به بوضوح (لا تقل «ما عندي تفاصيل أكيدة»)، ولا تذكر اسم جزء من معرفتك.")
+        guidance += _sp_text
+    elif it.get("series_unknown51"):
+        _su51 = it["series_unknown51"]
+        _tt51 = [all_books[i]["title"] for i in _su51["ids"] if i in all_books]
+        guidance += ((f" The visitor asks which book of the series «{_su51['series']}» comes first: none of its books in stock has a part number or"
+                      " the year it first came out in our records, so its order is not recorded here. Say that plainly in one sentence, name the"
+                      " books we have (" + ", ".join(f"«{t}»" for t in _tt51) + "), and never present the order of facts or of this list as the"
+                      " series' order, never call one of them the first, and never give an order or years from your own knowledge.")
+                     if language == "en" else
+                     f" الزائر يسأل عن أول كتاب في سلسلة «{_su51['series']}»: ولا كتاب منها عندنا مسجّل له رقم جزء ولا سنة صدوره الأولى، فترتيبها"
+                     " غير مسجّل عندنا. قل ذلك بوضوح في جملة، واذكر الكتب المتوفرة منها (" + "، ".join(f"«{t}»" for t in _tt51) + ")،"
+                     " ولا تقدّم ترتيب facts أو هذه القائمة على أنه ترتيب السلسلة، ولا تقل عن أي منها إنه الأول، ولا تذكر ترتيبًا أو سنوات من معرفتك.")
+        guidance += _sp_text
+    elif part_book:
         _n = part_book.get("series_position")
         _st = ("available" if is_available(part_book) else "not in stock now") if language == "en" else ("متوفر" if is_available(part_book) else "غير متوفر الآن")
         guidance += ((f" The visitor asked for another part of a series: in our records part {_n} is «{part_book['title']}» (in facts, {_st}). Answer with it; never name a part from your own knowledge.")
@@ -11576,8 +15946,13 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                           " (مشاهد جريئة، «لا يناسب الأطفال»، ألفاظ قاسية، مخدرات أو كحول، إيذاء النفس) فنبّه عليه بوضوح في جملة قصيرة"
                           " إن فيه محتوى للكبار. لا تذكر كتابًا آخر من معرفتك."))
         else:
-            guidance += ((" The reader is a child. Recommend only from facts; do not mention any other title from your knowledge.") if language == "en" else
-                         (" القارئ طفل: اقترح فقط من facts (كلها مفحوصة لعمره). لا تذكر كتابًا آخر من معرفتك."))
+            if it.get("kid_person55"):
+                guidance += ((" The reader is a child. Recommend only from facts (all checked for his age except the adult-shelf biography named"
+                              " below); do not mention any other title from your knowledge.") if language == "en" else
+                             (" القارئ طفل: اقترح فقط من facts (كلها مفحوصة لعمره إلا سيرة رف الكبار المذكورة بعد). لا تذكر كتابًا آخر من معرفتك."))
+            else:
+                guidance += ((" The reader is a child. Recommend only from facts; do not mention any other title from your knowledge.") if language == "en" else
+                             (" القارئ طفل: اقترح فقط من facts (كلها مفحوصة لعمره). لا تذكر كتابًا آخر من معرفتك."))
     for ref, in_stock, found, outside in ([] if _ref_country_books else ref_notes):
         title = ref["title"]
         _pl36 = place36.get(title)
@@ -11615,14 +15990,37 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                          + ("؛ الكتب المختارة للشبه موجودة في facts مع سببها. قل إن الشبه حسب ما هو معروف عن الكتاب عمومًا، ولا تصف أحداثه ولا تضف عنه معلومات." if found
                             else "؛ ما قدرنا نربطه بكتبنا: قل ذلك باختصار واسأله وش اللي عجبه فيه."))
     if _ref_country_books:
-        _rt = "، ".join("«" + n[0]["title"] + "»" for n in ref_notes)
         _cn = "، ".join(country[1][:3])
-        guidance += ((f" {_rt}: in our stock (never say otherwise), but none of our books like it is by an author from {_cn}. The books"
-                      " in facts are by authors from there: say that in one short sentence and offer them as books by authors from there,"
-                      " not as similar ones; ask no question about what the visitor meant.")
+        # QADFIX40 (QAD 2026-11-15, grave 25.2): «ساق البامبو» is not in our catalogue — the line said «موجود عندنا (لا تقل غير
+        # ذلك)» for every reference and the reply opened «ساق البامبو متوفرة عندنا». The stock word comes from in_stock, as below.
+        _have40 = [n[0]["title"] for n in ref_notes if n[1]]
+        _miss40 = [n[0]["title"] for n in ref_notes if not n[1]]
+        if language == "en":
+            if _have40:
+                guidance += " " + ", ".join(f"«{t}»" for t in _have40) + ": in our stock (never say otherwise)."
+            if _miss40:
+                guidance += (" " + ", ".join(f"«{t}»" for t in _miss40) + ": NOT available here (never say we have it; say so"
+                             " plainly in the first sentence).")
+            guidance += (f" None of our books like it is by an author from {_cn}. The books"
+                         " in facts are by authors from there: say that in one short sentence and offer them as books by authors from there,"
+                         " not as similar ones; ask no question about what the visitor meant.")
+        else:
+            if _have40:
+                guidance += " " + "، ".join(f"«{t}»" for t in _have40) + " موجود عندنا (لا تقل غير ذلك)."
+            if _miss40:
+                guidance += (" " + "، ".join(f"«{t}»" for t in _miss40) + " غير متوفر عندنا (لا تقل أبدًا إنه موجود أو متوفر؛ قل"
+                             " في أول جملة إنه ما عندنا).")
+            guidance += (f" وما عندنا كتاب يشبهه لمؤلف من {_cn}. كتب facts لمؤلفين من هناك: قل ذلك"
+                         " في جملة قصيرة واعرضها على أنها لمؤلفين من هناك، لا على أنها تشبهه، ولا تسأله وش يقصد.")
+    if it.get("country_first1118"):
+        # DECIDE1118 (QADFIX40 (b)): the country's authors first, the similar books by others after
+        _cn18 = "، ".join(it["country_first1118"]["country"])
+        _ot18 = [f["title"] for f in facts if f["id"] in it["country_first1118"]["others"]]
+        guidance += ((f" The visitor asked for an author from {_cn18}: present the books by authors from there FIRST. Only after them, you may"
+                      " add " + ", ".join(f"«{t}»" for t in _ot18) + f" as close to the book named but by authors NOT from {_cn18} — say so plainly.")
                      if language == "en" else
-                     (f" {_rt} موجود عندنا (لا تقل غير ذلك)، لكن ما عندنا كتاب يشبهه لمؤلف من {_cn}. كتب facts لمؤلفين من هناك: قل ذلك"
-                      " في جملة قصيرة واعرضها على أنها لمؤلفين من هناك، لا على أنها تشبهه، ولا تسأله وش يقصد."))
+                     (f" الزائر طلب كاتبًا من {_cn18}: اعرض كتب الكتّاب من هناك أولًا. وبعدها فقط لك أن تضيف "
+                      + "، ".join(f"«{t}»" for t in _ot18) + f" على أنها قريبة من الكتاب المذكور لكن كتّابها ليسوا من {_cn18}، وقل ذلك بصراحة."))
     if ref_unmatched_only:
         title = ref_notes[0][0]["title"]
         guidance = (f"The visitor wants a book like «{title}», and we do not know enough about that book to find a similar one among ours. "
@@ -11656,6 +16054,12 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                      if language == "en" else
                      (f" «{absent_author['name_ar']}» مؤلف معروف" + (f" ({_note})" if _note else "") + (f"، من أعماله {_known}" if _known else "")
                       + "، لكن ما عندنا من كتبه شيء الآن. قل ذلك أولًا بجملة واحدة (لك أن تذكر عملًا أو عملين من أعماله المذكورة هنا فقط)، ثم اعرض كتب facts على أنها الأقرب له، ولا تقل أبدًا إنه موجود عندنا."))
+    if it.get("absent_both50") and not absent_author:
+        guidance += ((f" We have none of {it['absent_both50']}'s own books in stock now: say that first, in one plain sentence, then offer the books"
+                      " in facts for the rest of the wish; never write as if they were his or shared his writings.")
+                     if language == "en" else
+                     f" ما عندنا الآن من كتب «{it['absent_both50']}» نفسه شيء: قل ذلك أولًا بجملة واضحة، ثم اعرض كتب facts لباقي طلبه،"
+                     " ولا تكتب كأنها من كتبه أو تشارك كتاباته.")
     if similar_author and (similar_found or not own_shown):
         if language == "en":
             guidance += (f" The visitor wants books similar to the author «{author_name}»."
@@ -11695,7 +16099,7 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                      (f" ما لقينا كتابًا متوفرًا مصنّفًا «{named}» ضمن باقي الطلب" + (" (" + "، ".join(labels) + ")" if labels else "")
                       + f". الكتب في facts تلتزم بباقي الطلب: اعرضها كاقتراح. الكتاب اللي توضّح نبذته أو سببه أنه «{named}» أو ما يدل عليه قدّمه على أنه منه بلا تحفظ، وقل «ما أقدر أؤكد» فقط عن كتاب ما توضّح نبذته ذلك. لا تقل إنه ما عندنا شيء."))
     if topics_found:
-        named = "، ".join(topics_found)
+        named = "، ".join(chat_rules.football_word57(t) for t in topics_found)   # QADFIX57 (36.2): «كره القدم» is said «كرة القدم»
         guidance += ((f" The visitor asked about the subject: {named}. The books in facts whose reason says they are about it are the matches: present those first, and say plainly of any other book that it only shares the category."
                       if not topic_strict else
                       f" The visitor asked about the subject: {named}. Show only the books whose facts make clear they are about it; never a book that «only shares the category»: two that fit beat four that scatter. Mind the word's sense: a book whose title or summary uses it in another sense than the visitor's (towers for someone asking about the zodiac) is neither shown nor mentioned.") if language == "en" else
@@ -11755,6 +16159,16 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     # QADFIX20 (case 21.3): a shelf label we could not filter on is already said above (read by the summary), not again as
     # «I found no book about it» beside the books whose summary is about it
     _unsup_said = [u for u in unsupported if u not in (relaxed_subgenres or ())]
+    if it.get("longest_common45") and order_by == "longest":
+        # QADFIX45 (case 6.1): the longest books carrying the common subject word were found
+        _lc45 = [u for u in _unsup_said if u in it["longest_common45"]]
+        _unsup_said = [u for u in _unsup_said if u not in _lc45]
+        if _lc45:
+            guidance += ((f" Every book in facts names «{', '.join(_lc45)}» in its title, subjects, summary or hook: present them as the"
+                          " longest we have about it (say in a word what part it plays in each, from its facts).")
+                         if language == "en" else
+                         (f" كل كتب facts يذكر «{'، '.join(_lc45)}» عنوانها أو موضوعاتها أو نبذتها: قدّمها كأطول ما عندنا عنه"
+                          " (وقل بكلمة دوره في كل كتاب من facts)."))
     _al39 = [u for u in (it.get("standalone39") or ()) if u in _unsup_said]
     if _al39:
         # QADFIX39 #3 (cases 9.2–9.3): a standalone is applied from our series records (facts' series field), not as a subject
@@ -11770,6 +16184,16 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                      " البحث لا يستطيع تطبيق هذه الرغبات بدقة: " + "، ".join(_unsup_said) + ". لا تقل إن بياناتها غير موجودة في المكتبة."
                      " وإذا كانت إحداها موضوعًا (عن ماذا يكون الكتاب) وما في facts كتاب واضح أنه عنه من نبذته أو موضوعاته، فقل بصراحة أولًا إنك ما لقيت كتابًا عنه هنا، ثم اعرض كتب facts على حقيقتها، لا على أنها عنه.")
     _st38 = [u for u in (it.get("style_wish38") or ()) if u in _unsup_said]
+    _ch42 = [u for u in _st38 if character_wish41(u) or re.search(r"(?:^| )(?:ال)?شخصي(?:ات|ه)(?: |$)", " ".join(normalize(u).split()))]
+    if _ch42:
+        # QADFIX42 (QAD 2026-11-17 case 5.1, minor): «روايات شخصياتها مرسومة بعمق» → the reply opened with «ما عندي مقياس أحكم فيه على عمق
+        # الشخصيات»: a wish on the characters is answered with novels, no apology first
+        _st38 = [u for u in _st38 if u not in _ch42]
+        guidance += ((f" «{', '.join(_ch42)}» is a wish about the characters, not a subject: offer the novels in facts at once, each with a reason"
+                      " from its facts; do not open with an apology or say you cannot judge characters, and call a book's characters deep or"
+                      " real only if its facts say so.") if language == "en" else
+                     (f" «{'، '.join(_ch42)}» رغبة في الشخصيات لا موضوع: اعرض روايات facts مباشرة بسبب لكل واحدة من معلوماتها؛ لا تبدأ"
+                      " باعتذار ولا بأنك ما تقدر تحكم على الشخصيات، ولا تصف شخصيات كتاب بالعمق أو الواقعية إلا إذا قالت facts ذلك."))
     if _st38:
         # QADFIX38 #1 (case 15.1, grave): «لغة فصيحة متينة» is how the book is written, not what it is about
         guidance += ((f" «{', '.join(_st38)}» describes the language / style of the writing, not a subject: we have no measure of how a book"
@@ -11824,10 +16248,60 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
             q7["women_award27"] = women_award_counts(all_books, prefs, _gw)
         if _n_people > 1 and not _women27:
             nb, na, nl = len(_kinds["book"]), len(_kinds["author"]), len(_kinds["list"])
-            guidance += ((f" In stock now for this prize wish: {nb} books that won it themselves, {na} more whose author won it, {nl} more that were only shortlisted / longlisted / nominated ({_n_people} authors in all). facts hold only some: when asked who / which / how many / what else, start with the number that fits the question (a «who won» / «which winners» question: the books that won it themselves), then name a few as examples and offer more; never call the books in facts all of them or count only those (QADFIX14 م1).")
-                         if language == "en" else
-                         f" المتوفر عندنا الآن لطلب الجائزة: {fmt_num(nb)} كتابًا فاز هو نفسه، و{fmt_num(na)} كتابًا فاز مؤلفه، و{fmt_num(nl)} كتابًا وصل للقوائم أو رُشّح فقط (لـ{fmt_num(_n_people)} مؤلفًا). facts فيها بعضها فقط: إذا سأل «مين» أو «أي» أو «كم» أو «وش غيره» فابدأ بالعدد المناسب لسؤاله (سؤال «وش فاز» = الفائزة هي نفسها) ثم اذكر بعضها أمثلة واعرض أن تذكر المزيد؛ لا تقل إن كتب facts هي كلها ولا تعدّها وحدها.")
-            if nb == 0 and nl:
+            # QADFIX40 (QAD 2026-11-15, grave 11.1): «٠ كتابًا وصل للقوائم» was said (and repeated by the reply) where only the winners were
+            # read as asked; a zero for the lists is never said without the whole library's count beside it, and with the winners alone
+            # asked the lists are not counted at all
+            _res40 = prefs.get("award_results") or None
+            _lib_list40 = 0
+            if nl == 0 and _res40 != ["winner"]:
+                _lib_list40 = len({(normalize(b["title"]), normalize(b.get("author"))) for b in all_books.values()
+                                   if is_available(b) and (not _gw or b.get("genre") in _gw)
+                                   and (lambda _l: _l and not any(x.startswith("فاز") or x.startswith("مؤلفه فاز") for x in _l))(
+                                       honors.matches_award(b["book_id"], prefs["awards"], prefs.get("award_year"), prefs.get("award_min_year"),
+                                                            prefs.get("award_max_year"), _res40))})
+            if _res40 == ["winner"]:
+                _nl_en40, _nl_ar40 = "", ""
+            elif nl == 0 and _lib_list40:
+                _nl_en40 = (f", none within the rest of the wish that was only shortlisted / longlisted / nominated (in the whole library"
+                            f" {_lib_list40} books of the same shelf were: never say we have none)")
+                _nl_ar40 = (f"، وما فيه ضمن بقية شروطه كتاب وصل للقوائم أو رُشّح فقط (وفي المكتبة كلها {fmt_num(_lib_list40)} كتابًا من الرف"
+                            f" نفسه وصل لقوائمها أو رُشّح لها: لا تقل أبدًا إنه ما عندنا)")
+            else:
+                _nl_en40 = f", {nl} more that were only shortlisted / longlisted / nominated"
+                _nl_ar40 = f"، و{fmt_num(nl)} كتابًا وصل للقوائم أو رُشّح فقط"
+            if _res40 and "winner" not in _res40 and nl and it.get("rest43") and last_batch:
+                # QADFIX43 (case 2.2): «اذكري الباقي» of the books that did not win — the rest not shown yet, all of them, never the winner
+                guidance += ((f" The visitor asks for the rest of the books that did NOT win this prize (only listed / nominated): {nl} more in stock"
+                              " that were not shown yet; they are in facts. Name them all (each with its list and year as its awards say), and never"
+                              " add a book that won it.")
+                             if language == "en" else
+                             (f" الزائر طلب الباقي من الكتب اللي ما فازت بالجائزة (وصلت لقوائمها أو رُشّحت فقط): باقي عندنا منها {fmt_num(nl)} كتابًا"
+                              " ما عُرضت بعد، وهي في facts. سمّها كلها (كل واحد بقائمته وسنته كما في awards)، ولا تضف كتابًا فاز بها."))
+            elif _res40 and "winner" not in _res40:
+                # the books that did not win it: one count, of them only (no «٠ فاز هو نفسه», which would read as «none won it here»)
+                _nn40 = nl or _lib_list40
+                guidance += ((f" The visitor wants the books that did NOT win this prize (only listed / nominated for it). In stock now: {_nn40}"
+                              f" such books{' (in the whole library; none within the rest of the wish)' if not nl else ''}. facts hold only some:"
+                              " start with that number, then name a few as examples (each with its list and year as its awards say in facts)"
+                              " and offer more; never offer a winner of it as the answer and never call the books in facts all of them.")
+                             if language == "en" else
+                             (f" الزائر يبغى الكتب اللي ما فازت بالجائزة (وصلت لقوائمها أو رُشّحت لها فقط). المتوفر عندنا منها الآن:"
+                              f" {fmt_num(_nn40)} كتابًا{' (في المكتبة كلها؛ ما فيه منها ضمن بقية شروطه)' if not nl else ''}. facts فيها بعضها فقط:"
+                              " ابدأ بهذا العدد ثم اذكر بعضها أمثلة (كل واحد بقائمته وسنته كما في awards في facts) واعرض أن تذكر المزيد؛"
+                              " لا تعرض كتابًا فاز بها على أنه الجواب، ولا تقل إن كتب facts هي كلها."))
+            else:
+                guidance += ((f" In stock now for this prize wish: {nb} books that won it themselves, {na} more whose author won it{_nl_en40} ({_n_people} authors in all). facts hold only some: when asked who / which / how many / what else, start with the number that fits the question (a «who won» / «which winners» question: the books that won it themselves), then name a few as examples and offer more; never call the books in facts all of them or count only those (QADFIX14 م1).")
+                             if language == "en" else
+                             f" المتوفر عندنا الآن لطلب الجائزة: {fmt_num(nb)} كتابًا فاز هو نفسه، و{fmt_num(na)} كتابًا فاز مؤلفه{_nl_ar40} (لـ{fmt_num(_n_people)} مؤلفًا). facts فيها بعضها فقط: إذا سأل «مين» أو «أي» أو «كم» أو «وش غيره» فابدأ بالعدد المناسب لسؤاله (سؤال «وش فاز» = الفائزة هي نفسها) ثم اذكر بعضها أمثلة واعرض أن تذكر المزيد؛ لا تقل إن كتب facts هي كلها ولا تعدّها وحدها.")
+                # QADFIX45 (QAD 2026-11-20 case 26.1, minor): «عندنا ٢٩٩ كتابًا لمؤلفين حاصلين على جوائز» for the Nobel — the count is of this
+                # prize only and is said with its name
+                _hl45 = [k for k in (prefs.get("awards") or []) if k != "any"]
+                if _hl45:
+                    _hn45 = " أو ".join(honors.AWARDS.get(k) or k for k in _hl45)
+                    guidance += ((f" These numbers are for «{_hn45}» only: say so with its name (never «authors who won prizes»).")
+                                 if language == "en" else
+                                 (f" هذه الأعداد لـ«{_hn45}» وحدها: اذكرها باسمها (لا تقل «مؤلفين حاصلين على جوائز»)."))
+            if nb == 0 and nl and not (_res40 and "winner" not in _res40):
                 # QADFIX25 (QAD 2026-10-31, case 27.1): «الكتب اللي أخذت آرثر سي كلارك؟» — none won it itself; «فرانكشتاين في بغداد»
                 # (shortlisted 2019) was left out for books whose authors won, and the reply named the work an author won for from
                 # memory («عن سكة حديدية تحت الأرض») while saying no book here won it
@@ -12068,6 +16542,15 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                          if language == "en" else
                          f" ما لقينا في سجلاتنا كتابًا متوفرًا {named}. قل ذلك بصراحة، وأضف أن سجلات الجوائز والأفلام عندنا ما زالت تُستكمل، واسأله وش يبغى بداله. لا تذكر جائزة أو فيلمًا من معرفتك.")
             open_questions.record("adaptation" if prefs.get("adaptation") and not prefs.get("awards") else "award", named)
+    if it.get("story_style44"):
+        # QADFIX44 (cases 35.2 / 41.2)
+        guidance += ((" The visitor wants the subject told in a story-like way (a novel or a narrative book on that same subject), not a"
+                      " study: offer first the novels / narrative books in facts that are on the subject; never call a study story-like; if"
+                      " none in facts is both, say so plainly in one sentence, then offer the nearest. The words «story-like» are never a title.")
+                     if language == "en" else
+                     (" الزائر يبغى الموضوع نفسه بأسلوب قصصي (رواية أو كتاب سردي عن الموضوع نفسه)، مو دراسة: قدّم أولًا روايات facts"
+                      " وكتبها السردية التي عن الموضوع، ولا تصف دراسة بأنها قصصية؛ وإن ما في facts كتاب يجمع الاثنين فقل ذلك بصراحة في جملة"
+                      " ثم اعرض الأقرب. كلمة «قصصي» ليست عنوانًا يُبحث عنه."))
     guidance += " Facts are a selected candidate list, NOT the entire inventory."
     if not absent_author:
         # QADFIX24 (QAD 2026-10-30, cases 10.2, 33.2): when the records already say none of the author's books is in stock, this
@@ -12149,10 +16632,21 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                               " المتوفرة على حقيقتها."))
                 it["kind_none28"] = _kind28
     _nw_dbg = None
-    if pub_years:
+    # INBOX1118 (library conversations 2026-11-18 §8.1 / §8.5): after «فاجئيني بكتب جديدة» every question on ONE book shown («قولي لي عن
+    # الرحلة»، «عطني ملخص…»، «قولي لي سعره»، «وش تقييم قرّائه؟») repeated «من الكتب الصادرة من ٢٠٢٣؛ صدر سنة ٢٠٢٦»: the carried
+    # new-release wish is said with recommendations, not on a fact question about one book
+    _one18 = {b["book_id"] for b in asked_books} | ({pronoun_book["book_id"]} if pronoun_book else set())
+    if (pub_years and _new_wish == "carried" and it.get("intent") == "about_book" and len(_one18) <= 1
+            and len(it.get("mentioned_titles") or []) <= 1 and not it.get("wants_new_options")):
+        it["new_note_skipped1118"] = True
+    if pub_years and not it.get("new_note_skipped1118"):
         lo, hi = pub_years
         _span = (f"{lo}–{hi}" if lo and hi else f"from {lo} on" if lo else f"up to {hi}")
         _span_ar = (f"من {lo} إلى {hi}" if lo and hi else f"من {lo} وبعدها" if lo else f"حتى {hi}")
+        if it.get("pub_gaps51"):
+            # QADFIX51 (case 33.1): «الخمسينات أو السبعينات» — the decade between them is not asked
+            _span += " (not " + ", ".join(f"{a}–{b}" for a, b in it["pub_gaps51"]) + ")"
+            _span_ar += " (بدون " + "، ".join(f"{a}–{b}" for a, b in it["pub_gaps51"]) + ")"
         if it.get("first_publication") and not q7.get("before_none28"):
             # QADFIX12 #11: the year the work FIRST came out, never our edition's year
             guidance += ((f" The visitor wants works first published {_span} (not new editions): " + (
@@ -12208,7 +16702,24 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                      if language == "en" else
                      (f" الزائر يبغى نسخًا باللغة {_ed[1]}: " + ("ما لقينا نسخة متوفرة بهذه اللغة؛ قل ذلك واسأله وش يبغى بداله." if edition_missing
                        else "كتب facts نسخها بهذه اللغة.")))
+        if it.get("edition_people45"):
+            # QADFIX45 (case 2.1)
+            _np45 = it["edition_people45"][1]
+            guidance += ((f" Except: none of our copies by {' or '.join(_np45)} is in {_ed[0]}; their books in facts are our copies in the other"
+                          " language. Say that plainly in one sentence and present one or two of them as such (each copy's language said);"
+                          " never say we have no title by them.")
+                         if language == "en" else
+                         (f" إلا أن نسخنا لـ{' و'.join(_np45)} ليست باللغة {_ed[1]}؛ كتبه في facts نسخنا باللغة الأخرى. قل ذلك بصراحة في جملة"
+                          " واعرض منها كتابًا أو اثنين كذلك (مع لغة كل نسخة)، ولا تقل إنه ما عندنا له كتاب."))
         _asked_in = [b for b in asked_books if is_available(b)]
+        if it.get("edition_title46") and _asked_in and all(((b.get("language") or "ar").strip() or "ar") == edition for b in _asked_in):
+            # QADFIX46 (replay of case 35.1): with the English «1984» first in facts the model still said «ما عندنا نسخة إنجليزية من 1984»
+            _t46 = _asked_in[0]["title"]
+            guidance += ((f" «{_t46}» IS here in {_ed[0]}: our copy in {_ed[0]} is first in facts (copy_language). Say plainly that we have it"
+                          f" in {_ed[0]} and show it first; never say we have no copy of it in {_ed[0]}.")
+                         if language == "en" else
+                         (f" «{_t46}» موجود عندنا باللغة {_ed[1]}: نسختنا {_ed[1]} أول كتاب في facts (copy_language). قل بوضوح إنه عندنا"
+                          f" باللغة {_ed[1]} واعرضه أولًا، ولا تقل أبدًا إنه ما عندنا منه نسخة باللغة {_ed[1]}."))
         # QADFIX19 (QAD 2026-10-25, case 43.1): «ترجمة عربية لكبرياء وتحامل؟» — the work may be here in that language under its
         # translated title («كبرياء وهوى», same author): those copies go to the model, which knows whether one is the same work
         _alt_ed = []
@@ -12285,13 +16796,40 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                            for k in _ref_titles)]
     _named_kind_dbg = {"refs": sorted(_ref_titles), "here": [b["book_id"] for b in _named_here],
                        "like": [b["book_id"] for b in _named_like], "asked": [b["book_id"] for b in asked_books]}
-    if _named_like and not _named_here and it.get("intent") != "about_book":
+    if it.get("liked57"):
+        # QADFIX57 (cases 11.1–11.2): the book he has read and liked is the model; no link with it that a book's facts do not state
+        # (11.2: «شقاق العرب» was said to share Sudan and East / West with «موسم الهجرة إلى الشمال» — its summary is on Quraysh)
+        _lt57 = "، ".join(dict.fromkeys(f"«{all_books[i]['title']}»" for i in it["liked57"][:2] if i in all_books))
+        if _lt57:
+            guidance += ((f" He has read {_lt57} and liked it, and wants books like it: do not offer {_lt57} itself. Say of each book in facts only"
+                          " what its own facts say (its subject, mood, kind); never claim it shares a theme, a place or a question with that book unless"
+                          " its facts say so.")
+                         if language == "en" else
+                         f" الزائر قرأ {_lt57} وأعجبه ويبغى كتبًا تشبهه: لا تعرضه هو. قل عن كل كتاب في facts ما تقوله معلوماته فقط (موضوعه وأجواؤه ونوعه)،"
+                         " ولا تقل إنه يشترك معه في موضوع أو مكان أو سؤال إلا إذا قالت معلوماته ذلك.")
+    if it.get("less_known57"):
+        # QADFIX57 (case 11.1; INBOX1201 item 2): «مو من الكتب اللي الكل يعرفها / مو رائجة»
+        guidance += ((" He wants books that are not widely known: facts come with the less-read first (by their Goodreads ratings count); prefer"
+                      " those, and never call a book little known or a hidden gem unless its ratings count in facts is small.")
+                     if language == "en" else
+                     " الزائر يبغى كتبًا غير رائجة: كتب facts مرتبة من الأقل قراءة (عدد تقييماتها في Goodreads)؛ قدّم هذه أولًا، ولا تصف كتابًا"
+                     " بأنه غير معروف إلا إذا كان عدد تقييماته في facts قليلًا.")
+    if _named_like and not _named_here and it.get("intent") != "about_book" and not it.get("liked57"):   # (QADFIX57: he has read it)
         _nl = "، ".join(dict.fromkeys(f"«{b['title']}»" for b in _named_like[:2]))
         guidance += ((f" {_nl}, named as the kind he wants, is itself in stock: say so in one short clause (in case he has not read it), then"
                       " offer the books like it.")
                      if language == "en" else
                      f" {_nl} اللي ذكره الزائر نموذجًا متوفر عندنا نفسه: قل ذلك في عبارة قصيرة (لو ما قرأه)، ثم اعرض الكتب اللي تشبهه.")
-    if _named_here and len(_ref_titles) >= 1 and it.get("intent") != "about_book":
+    _same_copy56 = bool(edition and len(user_messages) >= 2 and len(normalize(user_messages[-1]).split()) <= 4
+                        and wanted_edition(user_messages[-1], language) == edition)
+    if _named_here and len(_ref_titles) >= 1 and it.get("intent") != "about_book" and _same_copy56:
+        # QADFIX56 (QAD 2026-12-01 case 21.2, minor): «أبيها بالإنجليزي» after «الحب في زمن الكوليرا» → its English copy and Ready Player One:
+        # a short follow-up asking for the copy language of the book itself is about that book — its copy alone, no other book unasked
+        _nh = "، ".join(dict.fromkeys(f"«{b['title']}»" for b in _named_here[:2]))
+        guidance += ((f" He asks for {_nh} itself in that language: show that copy (in the first sentence) and no other book unless he asks.")
+                     if language == "en" else
+                     f" يبغى {_nh} نفسه بهذه اللغة: اعرض نسخته (في أول جملة) ولا تعرض كتابًا آخر ما طلبه.")
+    elif _named_here and len(_ref_titles) >= 1 and it.get("intent") != "about_book":
         _nh = "، ".join(dict.fromkeys(f"«{b['title']}»" for b in _named_here[:2]))
         guidance += ((f" The visitor named {_nh} as the kind he wants, and we have it in stock: say so in the first sentence and show it first,"
                       " then the books like it.")
@@ -12306,6 +16844,31 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                      if language == "en" else
                      f" الزائر ذكر «{_company}» صانعًا للعمل المقتبس: ما نسجّل الشركة أو الاستوديو اللي أنتج الفيلم أو المسلسل. قل ذلك بوضوح في جملة"
                      f" قصيرة، واعرض الأعمال المقتبسة في facts بنوعها وسنتها، ولا تقل عن أي منها إنه من إنتاج «{_company}».")
+    if q7.get("adapt_only51"):
+        _ao51 = "، ".join(q7["adapt_only51"])
+        guidance += ((f" None of our adapted books is about «{', '.join(q7['adapt_only51'])}»: say so in one short sentence, then offer the adapted"
+                      " books in facts (their film or series and its year, as written there). Never say we have no adapted book.")
+                     if language == "en" else
+                     f" ما لقينا بين الكتب اللي تحوّلت كتابًا عن «{_ao51}» تحديدًا: قل ذلك في جملة قصيرة، ثم اعرض الكتب المقتبسة اللي في facts"
+                     " (العمل المرئي وسنته كما هو مكتوب هناك). لا تقل إنه ما عندنا كتاب تحوّل.")
+    if it.get("film_award52"):
+        # QADFIX52 (case 30.1): the Oscars are not recorded
+        guidance += (" The visitor asks for a book whose film won an Oscar: we do not record film awards (only the adaptation and its year)."
+                     " Say that plainly in one short sentence, then offer the adapted books in facts (their film and its year, as written there),"
+                     " the best known first, and never claim that a film won an Oscar or any film award."
+                     if language == "en" else
+                     " الزائر يبغى كتابًا فاز فيلمه بالأوسكار: ما نسجّل جوائز الأفلام (نسجّل العمل المقتبس وسنته فقط). قل ذلك بوضوح في جملة قصيرة،"
+                     " ثم اعرض الكتب المقتبسة اللي في facts (الفيلم وسنته كما هو مكتوب هناك)، الأشهر أولًا، ولا تقل عن أي فيلم إنه فاز بالأوسكار"
+                     " أو بأي جائزة سينمائية.")
+    if prefs.get("screen_desc51") or (it.get("prefs") or {}).get("screen_desc51"):
+        # QADFIX51 (case 26.1): «مسلسلات رمضانية / خليجية» — when or where a series was shown is not recorded
+        guidance += (" The visitor describes the screen work (when or where it was shown, e.g. a Ramadan or Gulf series): we record the kind of"
+                     " adaptation and its year, not the season, channel or country it was shown in. Offer the adaptations in facts with their year;"
+                     " if he asked for that detail, say plainly in one short sentence that it is not recorded, and never claim one was shown then."
+                     if language == "en" else
+                     " الزائر وصف العمل المرئي (متى أو أين عُرض، مثل مسلسل رمضاني أو خليجي): نسجّل نوع العمل المقتبس وسنته فقط، لا الموسم أو القناة"
+                     " أو البلد اللي عُرض فيه. اعرض الأعمال المقتبسة في facts بسنتها؛ وإن سأل عن هذا التفصيل فقل في جملة قصيرة إنه غير مسجّل"
+                     " عندنا، ولا تدّعِ أن عملًا عُرض في رمضان.")
     if _PLATFORM.search(normalize(" ".join(user_messages[-2:]))):
         # «رواية تحولت لمسلسل على نتفلكس» (QAD 2026-10-15, case 33): which platform showed a film is not stored
         guidance += (" The visitor names a streaming platform: we do not record which platform showed an adaptation."
@@ -12335,7 +16898,7 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                          if language == "en" else
                          f" طلب الزائر كتّابًا من {_place}: كتب facts لمؤلفين مسجّلين أنهم من هناك.")
             # QADFIX7 #3 (case 43.2): «اللي مؤلفها سعودي منها» — the books shown before that are not by an author from there
-            _keys7 = [normalize(n) for n in country[1]]
+            _keys7 = [normalize(n) for n in country_spellings53(country[1])]
             _o7 = book_origins()
             _not7 = [f["title"] for f in facts if str(f.get("why_it_matches") or "") in ("سأل عنه الزائر", "You asked about it.")
                      and not any(k in _o7.get(f["id"], "") for k in _keys7)]
@@ -12411,7 +16974,8 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
             it.setdefault("own_language_copy28", []).append([f["id"], _o28["book_id"]])
     if language == "en" and not edition and any((all_books.get(f["id"]) or {}).get("language", "ar") != "en" for f in facts if f["id"] in all_books):
         guidance += (" The visitor writes in English: for each book you present whose copy_language is Arabic, say plainly that our copy is in Arabic."
-                     " Prefer the books whose copy is in English.")
+                     + (" The order asked (shortest, longest …) is over every copy, whatever its language: give the books in that order."
+                        if it.get("all_copies49") else " Prefer the books whose copy is in English."))
     if language == "en" and any(re.search(r"[؀-ۿ]", (all_books.get(f["id"]) or {}).get("title") or "") for f in facts):
         # QADFIX28 (QAD 2026-11-04 cases 14.2, 30.1; 2026-11-05 cases 14.2, 23, 50.1): «أصدقائي by إيمانويل بوف», «We have novels by
         # إليف شافاق» — an English reply in Arabic script (also when he asked for English copies and we have only Arabic ones)
@@ -12423,8 +16987,20 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                      " facts give it (otherwise write the name in Latin letters as it is usually spelled in English); for a book whose copy is in"
                      " Arabic, give its title in English — its published English title when you are sure of it, else a short English rendering of"
                      " its meaning in quotes — and right after it, in «», the copy's own Arabic title exactly as facts write it (for example:"
-                     " The Little Prince («الأمير الصغير»)), and say our copy is in Arabic. Those «…» titles are the only Arabic words in the reply.")
-    if pronoun_book and is_available(pronoun_book):
+                     " The Little Prince («الأمير الصغير»)), and say our copy is in Arabic. Those «…» titles are the only Arabic words in the reply."
+                     # QADFIX45 (QAD 2026-11-20 case 2.2, medium): «مانديل بائع الكتب القديمة» came as "Bookshop Girl" — a title of the
+                     # model's own, not the work's name nor its meaning
+                     " A rendering is word for word: every word of the Arabic title in English, in quotes, nothing changed or added"
+                     " («مانديل بائع الكتب القديمة» → \"Mendel the Old-Book Seller\"); never a different or invented title.")
+    if pronoun_book and is_available(pronoun_book) and it.get("pronoun_said46") and pronoun_book["book_id"] not in (last_batch or []):
+        # QADFIX46 (case 35.3): the copy the visitor names now («١٩٨٤ الانجليزية»), not one just shown
+        _pl46 = (pronoun_book.get("language") or "ar").strip() or "ar"
+        guidance += (f" The visitor's «it» is «{pronoun_book['title']}», our copy in {'English' if _pl46 == 'en' else 'Arabic'} that he names now"
+                     " (first in facts, with its price_sar); answer about that copy, not a book shown before."
+                     if language == "en" else
+                     f" «ها» في سؤال الزائر تعني «{pronoun_book['title']}»، نسختنا {'الإنجليزية' if _pl46 == 'en' else 'العربية'} اللي سمّاها الآن"
+                     " (أول كتاب في facts، وسعرها في price_sar)؛ أجب عنها هي، لا عن كتاب عرضته قبل.")
+    elif pronoun_book and is_available(pronoun_book):
         guidance += (f" The visitor's «it» is «{pronoun_book['title']}», the copy just shown (copy_language in facts); answer about that copy."
                      if language == "en" else
                      f" «ها» في سؤال الزائر تعني «{pronoun_book['title']}»، النسخة اللي عرضتها له للتو (لغة نسختها في facts)؛ أجب عنها هي.")
@@ -12451,6 +17027,13 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         guidance += (f" The visitor asked for books from the publisher «{publisher_name}»: the books in facts marked with it are from that publisher. Never say you lack publisher details."
                      if language == "en" else
                      f" طلب الزائر كتبًا من «{publisher_name}»: الكتب في facts المذكور فيها هذا الناشر من إصداراته. لا تقل إنه ما عندك تفاصيل عن دور النشر.")
+        if it.get("pub_newest43"):
+            # QADFIX43 (case 23.1)
+            guidance += (" He asks for this publisher's newest: the books in facts are its editions in stock, newest edition first (edition_year):"
+                         " start with the newest and say the year of that edition (an older work in a new edition is said as such)."
+                         if language == "en" else
+                         " يسأل عن أحدث إصدارات هذا الناشر: كتب facts طبعاته المتوفرة مرتبة من الأحدث بسنة الطبعة (edition_year): ابدأ بالأحدث"
+                         " واذكر سنة طبعته (والعمل القديم في طبعة جديدة قل إنه طبعة جديدة له).")
         if _pub_key27:
             # QADFIX27 #6 (QAD 2026-11-05 cases 7.1–7.2: «كم عددها بالضبط؟» → «ما أقدر أحدد العدد»; 2026-11-04 case 27.1: one book named
             # of 23): the count from the catalog, one copy per work, like the prize counts
@@ -12476,20 +17059,112 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                          f" الزائر كان طالب {_ln_ar} قبل؛ ما لقينا منه كتابًا عن هذا الموضوع، فهذه الكتب من آداب أخرى. قل ذلك في جملة قصيرة أولًا، واختم بسؤاله: يفضّل يبقى في {_ln_ar} ولا يناسبه هذا؟")
     en = language == "en"
     if publisher_left:
+        it["publisher_left47"] = publisher_left   # QADFIX47 (case 26.1): our records settled it — no second look drops it
         guidance += (f" The visitor was looking at books from «{publisher_left}», and none of them fits this request: say that in one short sentence; the books in facts are from other publishers."
                      if en else
                      f" الزائر كان يتصفح إصدارات «{publisher_left}»، وما فيها ما يطابق هذا الطلب: قل ذلك في جملة قصيرة؛ كتب facts من دور نشر أخرى.")
+        # QADFIX47 (replay of cases 26.1 / 4.1: «ما عندنا ضمن المتوفر إصدارات من نهضة مصر» with 85 of its books in stock): the house's books
+        # are here, only none of them fits — the reply never says we have none of its books
+        _pk47 = publisher_key(publisher_left)
+        _pn47 = sum(1 for b in all_books.values() if is_available(b) and publisher_key(b.get("publisher") or "") == _pk47)
+        if _pn47:
+            guidance += ((f" We do have {_pn47} of their books in stock, just none that fits this: never say we have no books from them."
+                          if en else
+                          f" عندنا من إصداراتها {fmt_num(_pn47)} عنوانًا متوفرًا، لكن ولا واحد منها يطابق هذا الطلب: لا تقل إن ما عندنا إصدارات منها."))
+    if it.get("female_lead47"):
+        # INBOX1121: the female lead kept through the follow-ups, read from the summaries; no «all we have is sad» from a few cards
+        _flt47 = [f["title"] for f in facts if f["id"] in (it.get("_fl_set47") or set())][:4]
+        _said47 = bool(female_lead_wish47(user_messages[-1:]))
+        if _flt47:
+            guidance += ((f" The visitor wants a woman or a girl as the lead{'' if _said47 else ' (said earlier in this conversation; it still holds)'}:"
+                          f" the summaries of «{'», «'.join(_flt47)}» open on a woman or a girl — offer those first, checking from the summary that"
+                          " she is the lead.")
+                         if en else
+                         (f" الزائر يبغى بطولة نسوية{'' if _said47 else ' (قالها في رسالة سابقة وما زالت قائمة)'}: نبذة «{'»، «'.join(_flt47)}» تبدأ"
+                          " بامرأة أو فتاة — قدّمها أولًا، وتأكد من النبذة أنها البطلة."))
+        guidance += (" Facts are only a few books chosen for this request: never say that everything we have of a kind is sad, happy or"
+                     " missing («all we have with a female lead is sad»); speak only of the books in facts."
+                     if en else
+                     " كتب facts قليلة مختارة لهذا الطلب: لا تقل عن المكتبة كلها إن كل ما عندنا من نوع ما حزين أو سعيد أو غير موجود («اللي عندنا"
+                     " ببطولة نسوية كلها حزينة»)؛ تكلّم فقط عن كتب facts.")
     if publisher_unknown:
         guidance += (f" The visitor asked for the publisher «{publisher_unknown}»: we have no books of theirs in stock now. Say exactly that first; never present a book as theirs, and do not treat the publisher's name as a subject. Then ask what they like to read."
                      if en else
                      f" الزائر سأل عن دار النشر «{publisher_unknown}»: ما عندنا الآن كتب متوفرة من إصداراتها. قل ذلك بوضوح أولًا، ولا تقدّم أي كتاب على أنه منها، ولا تعامل اسم الدار كموضوع. ثم اسأله وش يحب يقرأ.")
     if price_max:
         _n_in = len(pool)
+        if topic_phrases and not price_missing:
+            # QADFIX43 (case 4.2): with a subject asked, the count is of the books on it at that price (it said «١٠٣٨ كتابًا», the shop)
+            _n_in = sum(1 for b in pool if topics.match(topic_phrases, b["book_id"], topic_index)[0] > 0)
+            it["price_topic43"] = _n_in
+            if not _n_in:
+                guidance += ((" No book in stock on this subject is within that price: say so plainly first, then offer the books in facts"
+                              " for what they are (their price said), never as books on the subject.") if en else
+                             (" ما عندنا عن هذا الموضوع كتاب متوفر ضمن هذا السعر: قل ذلك بوضوح أولًا، ثم اعرض كتب facts على حقيقتها"
+                              " (بسعر كل واحد)، لا على أنها عنه."))
+                _n_in = len(pool)
         guidance += ((f" The visitor will pay up to {price_max} SAR: " + (f"every book in facts is within it (price_sar); say each price. {_n_in} available books fit the request at that price." if not price_missing
                        else "nothing in the request is that cheap; say so, and give the price of what you offer."))
                      if en else
                      (f" الزائر حدّد سعرًا لا يتجاوز {fmt_num(price_max)} ريالًا: " + (f"كل كتب facts ضمن هذا الحد (price_sar)؛ اذكر سعر كل كتاب. المتوفر ضمن طلبه بهذا السعر {fmt_num(_n_in)} كتابًا، فلا تقل إنه ما عندنا." if not price_missing
                        else "ما لقينا ضمن طلبه كتابًا بهذا السعر؛ قل ذلك، واذكر سعر ما تعرضه.")))
+        if it.get("near_price53") and not chat_rules._ABOUT53.search(" " + " ".join(chat_rules.num_canon(_last_msg).split()) + " "):
+            # QADFIX54 (case 5.2): «طيب لو أزيد لحدود ستين؟» — a raised budget
+            guidance += ((f" He raised his budget to {price_max} SAR: the first books in facts are the ones the new budget brings within reach (the nearest"
+                          f" under {price_max}) — offer those first, never only the cheap ones shown before.") if en else
+                         (f" رفع ميزانيته إلى {fmt_num(price_max)} ريال: أول كتب facts هي اللي صارت ضمن ميزانيته الجديدة (الأقرب تحت {fmt_num(price_max)})،"
+                          " فابدأ بها ولا تقتصر على الأرخص."))
+        elif it.get("near_price53"):
+            # QADFIX53 (case 49.3): «بأربعين ريال تقريبا»
+            guidance += ((f" He said «about {price_max}»: the first books in facts are the nearest under {price_max} SAR — offer those first.") if en else
+                         (f" قال «تقريبًا {fmt_num(price_max)}»: أول كتب facts هي الأقرب تحت {fmt_num(price_max)} ريال، فابدأ بها ولا تقدّم الأرخص بكثير."))
+    if it.get("teen_adult54"):
+        # QADFIX54 (case 6.1): the adult-shelf books of the kind after the age-fitting ones, for a teenager
+        _ta54 = "، ".join(f"«{all_books[i]['title']}»" for i in it["teen_adult54"] if i in all_books)
+        guidance += ((f" {_ta54} are from the adult shelf: offer the young readers' books first, and if you offer one of these, say plainly"
+                      " it is from the adult shelf (and any content warning in its facts).") if language == "en" else
+                     (f" {_ta54} من رف الكبار: قدّم كتب اليافعين أولًا، وإذا عرضت واحدًا منها فقل بوضوح إنه من رف الكبار (ومع أي تنبيه محتوى في معلوماته)."))
+    if it.get("kid_person_first57"):
+        guidance += ((" None of the books for the reader's age in facts is about what was asked: offer first the adult-shelf book(s) about the person"
+                      " named below, saying plainly they are from the adult shelf.") if language == "en" else
+                     " ما في facts كتاب لعمره عن الموضوع المطلوب: قدّم أولًا كتاب رف الكبار عن الشخص المذكور بعد، وقل بوضوح إنه من رف الكبار.")
+    if it.get("kid_person55"):
+        # QADFIX55 (case 8.1): the life story of the person the child loves, from the adult shelf, after the books for his age
+        _kp55g = "، ".join(f"«{all_books[i]['title']}»" for i in it["kid_person55"] if i in all_books)
+        if it.get("kid_person56"):
+            # QADFIX56 (case 7.1): a book about (or by) the person from any adult shelf, not only a biography
+            guidance += ((f" {_kp55g}: from the adult shelf, about (or by) the person he asked for — offer the books for his age first, then"
+                          " these, saying plainly they are from the adult shelf and what each is (from its summary); never say we have nothing"
+                          " about that person.") if language == "en" else
+                         (f" {_kp55g}: من رف الكبار، عن الشخص اللي طلبه أو بقلمه — قدّم كتب عمره أولًا، ثم هذه وقل بوضوح إنها من رف الكبار"
+                          " (ويحسن أن يطّلع عليها ولي الأمر) وما هو كل كتاب من نبذته، ولا تقل إنه ما عندنا شي عن هذا الشخص."))
+        else:
+            guidance += ((f" {_kp55g}: a biography from the adult shelf about the person he asked for, with no age range recorded — offer the"
+                          " books for his age first, then this one, saying plainly it is from the adult shelf (a parent may want to look at it"
+                          " first); never say we have nothing about that person.") if language == "en" else
+                         (f" {_kp55g}: سيرة من رف الكبار عن الشخص اللي طلبه، وما لها عمر مسجّل — قدّم كتب عمره أولًا، ثم هذه وقل بوضوح إنها من رف"
+                          " الكبار (ويحسن أن يطّلع عليها ولي الأمر)، ولا تقل إنه ما عندنا شي عن هذا الشخص."))
+    if it.get("new_gen54"):
+        # QADFIX54 (case 49.1): «من الجيل الجديد»
+        guidance += ((" He asks for the new generation of writers: we record no writer's age, so the books in facts come newest first (the year each"
+                      " was published); offer them as recent books, say each one's year, and never answer that nothing fits because of these words.")
+                     if language == "en" else
+                     (" يبغى كتّابًا من الجيل الجديد: ما نسجّل أعمار الكتّاب، فكتب facts مرتبة من الأحدث صدورًا؛ قدّمها على أنها أحدث ما عندنا واذكر سنة"
+                      " صدور كل كتاب، ولا تقل إنه ما فيه شيء بسبب هذه الكلمة."))
+    if it.get("field54"):
+        # QADFIX54 (case 28.1): «أبي كتاب يفهمني التضخم» — the concept's field
+        _f54 = "، ".join(dict.fromkeys(it["field54"]))
+        guidance += ((f" What he asks about is a concept of {_f54} (economics): offer the books in facts on {_f54} that explain it simply first;"
+                      " say plainly when a book is about the field in general rather than that concept itself, and never offer a novel or a story"
+                      " only because its summary mentions the word.") if language == "en" else
+                     (f" اللي يسأل عنه مفهوم من مفاهيم «{_f54}»: قدّم أولًا كتب facts عن {_f54} اللي تشرحه ببساطة، وقل بصراحة إذا كان الكتاب عن"
+                      " المجال عمومًا لا عن المفهوم نفسه، ولا تعرض رواية أو قصة لمجرد أن نبذتها تذكر الكلمة."))
+    if it.get("near_pages54"):
+        # QADFIX54 (case 12.1): «عدد صفحاتها تقريبا ٤٠٠»
+        _n54 = it["near_pages54"][0]
+        guidance += ((f" He asked for about {_n54} pages: the first books in facts are the nearest to {_n54} pages — offer those first, with each page count.")
+                     if language == "en" else
+                     (f" طلب حوالي {fmt_num(_n54)} صفحة: أول كتب facts هي الأقرب إلى {fmt_num(_n54)} صفحة، فابدأ بها واذكر عدد صفحات كل كتاب."))
     _qual = pprefs.get("qualities") or set()
     if "simple_style" in _qual:
         # QADFIX18 (inbox 2026-10-24, «سردها بسيط»): how a book is written, from readers' signs we hold for some books only
@@ -12506,7 +17181,10 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                      if language == "en" else
                      " الزائر يبغى كتابًا غير مبتذل وغير تقليدي: ما عندنا مقياس لهذا. قل ذلك في عبارة قصيرة، واعرض الكتب بالعلامة اللي عندنا"
                      " (جائزة الكتاب نفسه أو وصوله لقائمة جائزة في facts) واذكر هذا السبب؛ لا تصف كتابًا من عندك بأنه غير مبتذل، ولا تتكلم عن الابتذال كموضوع للكتاب.")
-    if pages_max or pages_min:
+    # (QADFIX49, QAD 2026-11-24 case 8.2, minor: "Is the Dickens one available in English?" after "under 200 pages" got "None of the English
+    # copies listed here has a recorded length of 199 pages or fewer": a question about the book in view answers that book only)
+    if (pages_max or pages_min) and (it.get("intent") != "about_book"
+                                     or re.search(r"صفح|pages?\b|\d", " ".join(normalize(user_messages[-1]).lower().split()))):
         _lim = (f"{pages_max} pages or fewer" if pages_max else f"at least {pages_min} pages") if en else (
             f"لا يتجاوز {fmt_num(pages_max)} صفحة" if pages_max else f"لا يقل عن {fmt_num(pages_min)} صفحة")
         guidance += ((f" The visitor set the length as a number: {_lim}. " + (f"Every book in facts is within it; say each page count (pages_approx). {pages_n} available books fit." if not pages_missing
@@ -12532,6 +17210,17 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         guidance += (f" The visitor asked for the cheapest: facts are sorted from the cheapest within the request, and the cheapest is «{order_first['title']}» at {order_first['price']:g} SAR. Say each price; never call another book the cheapest."
                      if en else
                      f" الزائر سأل عن الأرخص: كتب facts مرتبة من الأرخص ضمن طلبه، وأرخصها «{order_first['title']}» بسعر {order_first['price']:g} ريال. اذكر سعر كل كتاب، ولا تقل عن كتاب آخر إنه الأرخص.")
+        # QADFIX41 (QAD 2026-11-16 case 46.1, minor): «وش أرخص كتاب عندكم لغازي القصيبي؟» → two books at 32 named, a third at 32
+        # («حكاية حب») left out: the books that share the cheapest price are all named
+        _tie41 = [b for b in (order_list or []) if b.get("price") is not None and order_first.get("price") is not None
+                  and abs(float(b["price"]) - float(order_first["price"])) < 0.005]
+        _tie41 = list({b["book_id"]: b for b in _tie41}.values())
+        if len(_tie41) >= 2:
+            it["cheapest_tie41"] = [b["book_id"] for b in _tie41]
+            guidance += ((f" These {len(_tie41)} share that cheapest price: " + "; ".join(f"«{b['title']}»" for b in _tie41)
+                          + ". Name them all at that price.") if en else
+                         f" يتساوى في هذا السعر الأرخص {fmt_num(len(_tie41))} كتب: " + "، ".join(f"«{b['title']}»" for b in _tie41)
+                         + ". اذكرها كلها بهذا السعر.")
     elif order_by == "dearest":
         # QADFIX30 #1 (QAD 2026-11-07 cases 46.1–46.2): «ما أقدر أحدد أغلى كتاب فن على الإطلاق» while the prices are in our records
         _dl30 = (("; ".join(f"«{b['title']}» {b['price']:g} SAR" for b in order_list)) if en else
@@ -12548,6 +17237,13 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                       + ("(حسب أسعارنا لكل الكتب المتوفرة اللي تناسبه)" if _all33 else "(بين الكتب اللي عُرضت له قبل، كما سأل)") + "، وأغلاها"
                       f" «{order_first['title']}» بسعر {fmt_num(format(order_first['price'], 'g'))} ريال. الترتيب الصحيح: {_dl30}. ابدأ به واذكر سعره"
                       " حتى لو سبق عرضه (اعرضه مرة ثانية)، ولا تقل إنك ما تقدر تحدد الأغلى، ولا تقل عن كتاب آخر إنه الأغلى."))
+    elif order_by in ("shorter", "shortest") and it.get("near_pages53"):
+        # QADFIX53 (case 20.2): «أقصر شوي بس تظل طويلة، حول ٨٠٠»: the nearest to the figure first, never «the shortest»
+        guidance += ((f" The visitor wants something shorter, about {it['near_pages53']} pages: the books in facts are sorted by how close they are to"
+                      f" {it['near_pages53']} pages; present them in that order with each page count (pages_approx).")
+                     if en else
+                     (f" الزائر يبغى شيئًا أقصر، حول {fmt_num(it['near_pages53'])} صفحة: كتب facts مرتبة من الأقرب إلى {fmt_num(it['near_pages53'])}"
+                      " صفحة؛ قدّمها بهذا الترتيب واذكر عدد صفحات كل كتاب (pages_approx)، ولا تقل عن أحدها إنه الأقصر."))
     elif order_by == "shortest":
         guidance += (f" The visitor asked for the shortest: facts are sorted from the shortest within the request, and the shortest is «{order_first['title']}» ({order_first['page_count']} pages). Present them in that order with their page counts (pages_approx), naming the shortest first even if it was shown before."
                      if en else
@@ -12556,6 +17252,13 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         guidance += (f" The visitor wants something shorter than the books shown (the shortest had {shorter_none} pages): we have nothing shorter of that kind. Say so plainly; do not offer a book as long or longer."
                      if en else
                      f" الزائر يبغى شيئًا أقصر مما عُرض (أقصرها {fmt_num(shorter_none)} صفحة): ما عندنا أقصر من هذا النوع. قل ذلك بوضوح، ولا تقدّم كتابًا بنفس الطول أو أطول.")
+        # QADFIX56 (QAD 2026-12-01 case 19.2, minor): «أقصر» → «مهنتي هي الرواية ٢٢٤ وبعده كافكا على الشاطئ ٦٢١» while «تسوكورو تازاكي» (326)
+        # was in facts: if the reply names the next ones, they are the shortest of facts in order (page counts recorded)
+        _nx56 = sorted((all_books[f["id"]] for f in facts if f["id"] in all_books and (all_books[f["id"]].get("page_count") or 0) > shorter_none
+                        and f["id"] not in set(last_batch or ())), key=lambda b: (b["page_count"], b["book_id"]))[:3]
+        if _nx56:
+            guidance += ((" If you name the next shortest after saying so, in this order: " + "; ".join(f"«{b['title']}» {b['page_count']} pages" for b in _nx56) + ".")
+                         if en else (" وإذا ذكرت الأقصر بعده فبهذا الترتيب: " + "، ".join(f"«{b['title']}» {fmt_num(b['page_count'])} صفحة" for b in _nx56) + "."))
     elif order_by == "shorter":
         guidance += (" The visitor wants something shorter: the books in facts are shorter than the ones shown before, sorted from the shortest; say each page count (pages_approx)."
                      if en else
@@ -12583,6 +17286,18 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                      (f" الزائر سأل عن الأطول: كتب facts مرتبة من الأطول ضمن طلبه (حسب عدد الصفحات المسجّل لكل الكتب المتوفرة)، وأطولها"
                       f" «{order_first['title']}» ({fmt_num(order_first['page_count'])} صفحة). الترتيب الصحيح: {_ll27}. قدّمها بهذا الترتيب"
                       " واذكر عدد صفحات كل كتاب، وابدأ بالأطول حتى لو سبق عرضه، ولا تقل عن كتاب آخر إنه الأطول."))
+        _lp47 = it.get("longer_partial47")
+        if _lp47 and _lp47[0] in all_books and _lp47[0] in {f["id"] for f in facts}:
+            # QADFIX47 (case 12.1): a longer book about one of the subject words only
+            _lb47, _lw47 = all_books[_lp47[0]], [w for w in _lp47[1] if isinstance(w, str)]
+            _miss47 = [t for t in topic_phrases if t not in _lw47]
+            guidance += ((f" Longer than all of these is «{_lb47['title']}» ({_lb47['page_count']} pages), but it is about «{'», «'.join(_lw47)}»"
+                          f" only (its facts say nothing of «{'», «'.join(_miss47)}»): name it right after them as the longest on that alone,"
+                          " in a few words, and do not call it the longest on everything asked.")
+                         if en else
+                         (f" وأطول منها كلها «{_lb47['title']}» ({fmt_num(_lb47['page_count'])} صفحة)، لكنه عن «{'»، «'.join(_lw47)}» فقط (معلوماته"
+                          f" ما تذكر «{'»، «'.join(_miss47)}»): اذكره بعدها مباشرة بكلمات قليلة على أنه الأطول في هذا وحده، ولا تقل إنه الأطول"
+                          " في كل ما طلب."))
     _tw32g = [all_books[i]["title"] for i in it.get("title_words32") or [] if i in all_books and i in {f["id"] for f in facts}]
     if _tw32g and not order_by:
         # QADFIX32 #5 (case 28.1): the title the visitor half remembers is in stock — offered, not asked about
@@ -12631,12 +17346,13 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                       " بعد كتب رف اليافعين، وقل ذلك بكلمات قليلة (مع عمره من facts)."))
     if ya_kid36 and any(f["id"] in {b["book_id"] for _r, b in ya_kid36} for f in facts):
         # QADFIX36 #1 (Ibrahim «ج», case 8.2): a reader of 12–13 on the children's path
-        guidance += ((" The reader is 12 or 13: the books whose reason says «from the young readers' shelf» stand on our young readers'"
+        _ra48 = reader_age if reader_age is not None and reader_age < 12 else None   # QADFIX48: a reader of 9–11 is said as his age
+        guidance += ((f" The reader is {_ra48 if _ra48 else '12 or 13'}: the books whose reason says «from the young readers' shelf» stand on our young readers'"
                       " shelf, are of the kind asked and were checked for this age; offer them beside the children's books that suit the"
                       " reader's age, saying in a few words that they are from the young readers' shelf. Never offer a children's book recorded"
                       " for a much younger child when these are there.")
                      if en else
-                     (" القارئ عمره ١٢ أو ١٣: الكتب اللي سببها «من رف اليافعين» موجودة على رف اليافعين عندنا، ومن النوع المطلوب، ومفحوصة"
+                     ((f" القارئ عمره {fmt_num(_ra48)}" if _ra48 else " القارئ عمره ١٢ أو ١٣") + ": الكتب اللي سببها «من رف اليافعين» موجودة على رف اليافعين عندنا، ومن النوع المطلوب، ومفحوصة"
                       " لهذا العمر؛ اعرضها مع كتب الأطفال المناسبة لعمره، وقل بكلمات قليلة إنها من رف اليافعين. ولا تعرض كتاب أطفال مسجّلًا"
                       " لعمر أصغر بكثير ما دامت هذه موجودة."))
     if ya_adult37 and any(f["id"] in {b["book_id"] for _r, b in ya_adult37} for f in facts):
@@ -12720,11 +17436,14 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         guidance += (" A book asked about lists same_author_maybe_same_work: copies by the same author under another title or language."
                      " Count only those that ARE the same work (the English «Animal Farm» is «مزرعة الحيوان»; «مزرعة الحيوانات» is another"
                      " translation of it), give each one's language and number of copies, and leave the others out. When the page count is"
-                     " asked and the book itself has none, give the page count of the copy that IS the same work, with its language and publisher."
+                     " asked and the book itself has none, give the page count of the copy that IS the same work, with its language and publisher"
+                     # QADFIX41 (QAD 2026-11-16 case 27.2, minor): «مزرعة الحيوان كم صفحة؟» → only the English copy's «حوالي ١٤٠»
+                     " — after saying first that the page count of the copy asked about is not recorded with us."
                      if en else
                      " في الكتاب المسؤول عنه قائمة same_author_maybe_same_work: نسخ للمؤلف نفسه بعنوان أو لغة أخرى. احسب منها فقط ما هو"
                      " العمل نفسه (Animal Farm الإنجليزية هي «مزرعة الحيوان»، و«مزرعة الحيوانات» ترجمة أخرى له)، واذكر لغة كل نسخة وعدد نسخها،"
-                     " واترك الباقي. وإذا سُئل عن عدد الصفحات وما للكتاب نفسه عدد صفحات، فاذكر عدد صفحات النسخة التي هي العمل نفسه مع لغتها وناشرها.")
+                     " واترك الباقي. وإذا سُئل عن عدد الصفحات وما للكتاب نفسه عدد صفحات، فقل أولًا إن عدد صفحات النسخة المسؤول عنها غير مسجّل"
+                     " عندنا، ثم اذكر عدد صفحات النسخة التي هي العمل نفسه مع لغتها وناشرها.")
     if it.get("no_age_fit") is not None:
         _a = it["no_age_fit"]
         guidance += ((f" No book in facts is made for a {_a}-year-old in what was asked (language or kind): say that plainly first, then"
@@ -12793,6 +17512,20 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         guidance += (" الكتب اللي سببها أنها تتناول الموضوع نفسه: «" + "»، «".join(_about28) + "» — ابدأ بها. والكتب اللي نبذتها تذكره فقط («"
                      + "»، «".join(_ment28[:3]) + "») تأتي بعدها، وقل إن نبذتها تذكره فقط.")
         it["about_first28"] = [f["id"] for f in facts if f["title"] in _about28]
+    if it.get("age_up1118"):
+        # DECIDE1118 (QADFIX41 (c)): the book on the very subject, one year above the child's age, first, its age said
+        _bid18, _am18, _ra18 = it["age_up1118"]
+        _t18 = next((f["title"] for f in facts if f["id"] == _bid18 and f.get("available")), None)
+        if _t18:
+            guidance += ((f" «{_t18}» is the book on the very subject asked; its recorded age starts at {_am18}, one year above the child's"
+                          f" {_ra18}: present it FIRST and say its recorded age plainly (a little above his age, may need a hand at first),"
+                          " then the other books.")
+                         if en else
+                         (f" «{_t18}» هو الكتاب على الموضوع نفسه اللي طلبه، وعمره المسجّل من {fmt_num(_am18)} سنوات، أكبر من عمر الطفل"
+                          f" ({fmt_num(_ra18)}) بسنة واحدة: اعرضه أولًا واذكر عمره المسجّل بصراحة (أكبر من عمره بقليل، وقد يحتاج مساعدة"
+                          " في البداية)، ثم الكتب الأخرى."))
+        else:
+            it.pop("age_up1118", None)
     if it.get("decade29") and not it.get("war_place28"):
         # QADFIX29 #4 (QAD 2026-11-06 case 10)
         _dn29 = decade_name29(it["decade29"], "en" if en else "ar")
@@ -12915,7 +17648,9 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
             continue
         _lg35 = [b for b in all_books.values() if is_available(b) and re.match(r"\s*[^:：(\[–—\-]+$", b.get("title") or "")
                  and chat_rules.title_key(b.get("title") or "").startswith(_mk35 + " ")
-                 and len(chat_rules.title_key(b.get("title") or "").split()) >= len(_mk35.split()) + 2]
+                 and len(chat_rules.title_key(b.get("title") or "").split()) >= len(_mk35.split()) + 2
+                 # QADFIX47 (case 33.1): «تاريخ الفلسفة الغربية 1/3» is that work in parts (a volume tail only), not a longer title
+                 and not _vol_tail47(chat_rules.title_key(b.get("title") or "")[len(_mk35):])]
         if _lg35:
             it["title_head_only35"] = [b["book_id"] for b in _lg35[:2]]
             guidance += ((f" The visitor named «{_m35}»: no work of ours has that title alone; «{_lg35[0]['title']}» only begins with those words."
@@ -13021,7 +17756,15 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         # English guidance lines say "a bookseller"; the model translated it as «البوّاق» / «الكتبّاس»
         # (QA 2026-10-08): the Arabic words are given
         guidance = guidance.replace("a bookseller", "«موظف المكتبة»").replace("bookseller", "«موظف المكتبة»")
-    if _q30_general:
+    if it.get("clarify_trilogy58") and not it.get("mentioned_titles"):
+        it["intent"] = "clarify"
+        facts = []
+        guidance = (("The visitor said «the trilogy» with no author. Show no book yet (show_book_ids empty); ask one short question: does he"
+                     " mean Naguib Mahfouz's Cairo Trilogy («ثلاثية القاهرة»), or another trilogy (its author or name)?") if language == "en" else
+                    ("الزائر قال «الثلاثية» بدون مؤلف. لا تعرض كتابًا الآن (show_book_ids فارغة)، واسأله سؤالًا واحدًا قصيرًا: هل يقصد"
+                     " «ثلاثية القاهرة» لنجيب محفوظ، ولا ثلاثية ثانية (اسمها أو مؤلفها)؟"))
+        guidance += f" Today's date is {time.strftime('%Y-%m-%d')}."
+    elif _q30_general:
         # CHATFIX30 (5): a general first message — no book on this turn: the model gets none to name, and asks one question
         it["intent"] = "clarify"
         facts = []
@@ -13039,6 +17782,26 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                      " عشان نختار له الأنسب). إذا سأل سؤالًا فأجب عنه أولًا في جملة قصيرة. ثم اسأله سؤالًا واحدًا قصيرًا ولطيفًا"
                      " يوضّح طلبه" + (f" في «{_subj}» (أي جانب منه، خفيف ولا عميق، مبتدئ ولا متعمق)" if _subj else
                                        " (المزاج، آخر كتاب عجبه، خفيف ولا عميق، قصة ولا معرفة)") + "."))
+        if re.fullmatch(r"(?:ال)?(?:محاوره|محاورات|قلطه|القلطه)", _subj or ""):
+            # QADFIX48 (QAD 2026-11-23 case 42.1, minor): «محاورة» alone → «تقصد المحاورة بين الأشخاص؟»: in Saudi usage it is first the
+            # sung poetry duel (شعر المحاورة / القلطة); the question names it beside the art of conversation
+            it["clarify_muhawara48"] = True
+            guidance += (" «Muhawara» here is usually the Saudi sung poetry duel (شعر المحاورة / القلطة): ask whether he means that poetry or"
+                         " books on the art of conversation." if language == "en" else
+                         " «المحاورة» عندنا غالبًا شعر المحاورة (القلطة): اسأله هل يقصد شعر المحاورة ولا كتب فن الحوار.")
+        guidance += f" Today's date is {time.strftime('%Y-%m-%d')}."
+    elif (it.get("intent") in ("smalltalk", "off_topic", "clarify") and len(user_messages) == 1
+          and re.fullmatch(r"(?:ال)?(?:محاوره|محاورات|قلطه|قلطا|قلطات)", " ".join(normalize(re.sub(r"[؟?!.،,]", " ", user_messages[-1])).split()))):
+        # QADFIX49 (QAD 2026-11-24 case 12.1, minor): «قلطه» alone → a greeting: like «محاورة» (QADFIX48 42.1), the one word names the
+        # sung poetry duel — the question names it
+        it["intent"] = "clarify"
+        it["clarify_muhawara48"] = True
+        facts = []
+        guidance = (("The visitor wrote one word, «Qalta» / «Muhawara»: usually the Saudi sung poetry duel (شعر المحاورة / القلطة). Show no"
+                     " book yet (show_book_ids empty); ask one short question: does he mean that poetry, or books on the art of conversation?")
+                    if language == "en" else
+                    ("الزائر كتب كلمة واحدة («القلطة» / «المحاورة»)، وهي عندنا غالبًا شعر المحاورة (القلطة). لا تعرض كتابًا الآن (show_book_ids"
+                     " فارغة)، واسأله سؤالًا واحدًا قصيرًا: هل يقصد شعر المحاورة (القلطة) ولا كتب فن الحوار؟"))
         guidance += f" Today's date is {time.strftime('%Y-%m-%d')}."
     elif (it.get("intent") in ("recommend", "clarify") and not asked_books and not author_only and not similar_author
           and chat_rules.subject_question(user_messages[-1])):
@@ -13084,11 +17847,82 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                      " كم صفحته فقل إنه في هذا العدد من الأجزاء وما عندنا عدد صفحات الجزء الواحد؛ والكتب المختلفة المجموعة معًا"
                      " لا تُنسب لها سنة صدور أصلية واحدة ولا تقييم ولا جائزة.")
         debug["sets"] = [f["id"] for f in facts if f.get("set")]
+    # QADFIX41 (QAD 2026-11-16 case 34.2, medium): «ويسترن» → our question → «دراما وشخصيات» → two dramas, the western in facts left out
+    # silently: the kind asked first (carried, not in the latest message) comes first when only some books in facts are of it
+    if len(user_messages) > 1 and facts and not author_only:
+        _before41 = " " + " ".join(normalize(" ".join(user_messages[:-1])).split()) + " "
+        _last41 = " " + " ".join(normalize(user_messages[-1]).split()) + " "
+        for _s41 in prefs.get("subgenres") or ():
+            _sn41 = " ".join(normalize(_s41).split())
+            if not _sn41 or (" " + _sn41 + " ") not in _before41 or (" " + _sn41 + " ") in _last41:
+                continue
+            _of41 = [f for f in facts if f.get("available") and f["id"] in all_books
+                     and matching_subgenres(all_books[f["id"]], {"subgenres": [_s41]}, card=cards.get(f["id"]))]
+            if _of41 and len(_of41) < len([f for f in facts if f.get("available")]):
+                it.setdefault("carried_kind41", {})[_s41] = [f["id"] for f in _of41]
+                _t41 = [f"«{f['title']}»" for f in _of41[:3]]
+                guidance += ((f" The visitor asked for «{_s41}» first: of the books in facts only " + ", ".join(_t41)
+                              + " are of that kind; offer them first (say so when the copy is in English), and present no other book as one.")
+                             if language == "en" else
+                             (f" طلب الزائر «{_s41}» أولًا: الكتب اللي منه في facts هي " + "، ".join(_t41)
+                              + " فقط؛ اعرضها أولًا (وقل إن نسختها إنجليزية إذا كانت كذلك)، ولا تقدّم غيرها على أنه منه."))
+                break
+    if it.get("series42") and facts:
+        # QADFIX42 (case 49.1): the series asked by name with its author — its books in facts are the answer, said plainly
+        _sw42, _si42 = it["series42"]
+        _sf42 = [f for f in facts if f["id"] in set(_si42) and f.get("available")]
+        _set42 = [f for f in facts if f.get("set") and f.get("available") and f["id"] not in {x["id"] for x in _sf42}
+                  and author_matches(" ".join((author_request.get("full_name") or author_request.get("name_as_written") or "").split()),
+                                     all_books.get(f["id"], {}).get("author"))]
+        if _sf42 and it.get("series43"):
+            # QADFIX43 (case 5.1): the parts in their order, the series' recorded name beside the visitor's
+            _pos43 = dict(it["series43"]["parts"])
+            _sf42 = sorted(_sf42, key=lambda f: _si42.index(f["id"]) if f["id"] in _si42 else 99)
+            _sn43 = it["series43"]["name"]
+            _ts43 = [(f"«{f['title']}» (part {_pos43[f['id']]})" if language == "en" else f"«{f['title']}» (الجزء {fmt_num(_pos43[f['id']])})")
+                     if isinstance(_pos43.get(f["id"]), (int, float)) else f"«{f['title']}»" for f in _sf42[:8]]
+            guidance += ((f" The visitor asks for all the parts of the «{_sw42}» series (recorded here as «{_sn43}»): we have {len(_si42)} of its"
+                          f" parts in stock, in order: " + ", ".join(_ts43) + ". Say plainly that we have these parts, in this order, each one's copy"
+                          " language said; never say you cannot confirm which parts we have, and never call another of his books a part of it.")
+                         if language == "en" else
+                         (f" الزائر يسأل عن أجزاء «سلسلة {_sw42}» كلها (مسجّلة عندنا باسم «{_sn43}»): المتوفر عندنا منها {fmt_num(len(_si42))} أجزاء،"
+                          f" بالترتيب: " + "، ".join(_ts43) + ". قل بوضوح إن هذه الأجزاء متوفرة عندنا بهذا الترتيب (واذكر لغة نسختها)، ولا تقل إنك"
+                          " ما تقدر تتأكد أي أجزائها عندنا، ولا تقل عن كتاب آخر له إنه جزء منها."))
+            _sf42 = []
+        if _sf42:
+            _ts42 = [f"«{f['title']}»" for f in _sf42[:8]] + [f"«{f['title']}» (مجموعة)" if language != "en" else f"«{f['title']}» (a set)"
+                                                              for f in _set42[:2]]
+            guidance += ((f" The visitor asks for the «{_sw42}» series: of it we have in stock " + ", ".join(_ts42)
+                          + ". Say plainly which of them we have and offer them first; never say you cannot confirm what is in facts, and"
+                          " offer the author's other books only after them.") if language == "en" else
+                         (f" الزائر يسأل عن «سلسلة {_sw42}»: المتوفر عندنا منها " + "، ".join(_ts42)
+                          + ". قل بوضوح أي كتبها عندنا واعرضها أولًا، ولا تقل إنك ما تقدر تتأكد مما هو في facts؛ وكتب المؤلف الأخرى بعدها فقط."))
+    # QADFIX42 (QAD 2026-11-17 case 1.2, medium): «طيب والنسخة العربية بكم؟» → the right price, then «وأعتذر، ذكرت لك سابقًا نسخة إنجليزية وكتابًا
+    # آخر من دون معلومات مؤكدة عن توفرهما» — both were in stock: facts held the Arabic copy only. The books the last answer showed that are
+    # in stock and not in facts are said to be so, never apologised for
+    _prev42 = [all_books[i] for i in last_reply_ids if i in all_books and is_available(all_books[i])
+               and i not in {f.get("id") for f in facts}]
+    if _prev42 and it.get("intent") in ("about_book", "compare", "clarify", "smalltalk"):
+        _pt42 = "، ".join(f"«{b['title']}»" for b in _prev42[:4]) if language != "en" else ", ".join(f"«{b['title']}»" for b in _prev42[:4])
+        guidance += ((f" The books your last answer showed ({_pt42}) are in stock (checked): never apologise for them or say their availability"
+                      " was unconfirmed; answer only what is asked now.") if language == "en" else
+                     (f" الكتب اللي عرضتها في ردك السابق ({_pt42}) متوفرة فعلًا (تأكدنا): لا تعتذر عنها ولا تقل إن توفرها أو معلوماتها"
+                      " غير مؤكدة؛ أجب فقط عن سؤاله الآن."))
+        it["prev_in_stock42"] = [b["book_id"] for b in _prev42]
     # DECIDE1115 (Ibrahim 2026-11-15 «موافق عالتوصيات» on QADFIX38 (b) «ب»): one fact (one card) per work, its editions under it
     _lang1115 = bool(edition or _ed_said or it.get("copy_language"))
     _taken1115 = collapse_editions1115(facts, all_books, reason_by_id, lang_strict=_lang1115, language=language) if facts else {}
     if _taken1115:
         it["editions1115"] = {str(k): v for k, v in _taken1115.items()}
+    if price_max and not price_missing:
+        # QADFIX53 (QAD 2026-11-28 case 41.2, minor): «شي ثاني بنفس السعر» (up to 50) → «طبعة منشورات الربيع بـ٦٨٫٤٥»: an edition above the
+        # price the visitor set is not offered beside the one within it
+        for f in facts:
+            if f.get("other_editions"):
+                f["other_editions"] = [e for e in f["other_editions"] if not e.get("price_sar") or e["price_sar"] <= price_max]
+                if not f["other_editions"]:
+                    f.pop("other_editions", None)
+                    f.pop("edition_title", None)
     if any(f.get("edition_title") for f in facts):
         guidance += (" A book in facts with other_editions is one work we hold in several editions (bindings, boxes, publishers):"
                      " offer it once (its own id only in show_book_ids, never an edition's), and name its editions with each one's"
@@ -13106,6 +17940,17 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                 _ss1115.append(f["id"])
         if _ss1115:
             it["summary_series1115"] = _ss1115
+    _lat40 = re.findall(r"[A-Za-z][A-Za-z'’&:\-]*(?:\s+[A-Za-z][A-Za-z'’&:\-]*)+", user_messages[-1] or "") if language != "en" else []
+    if _lat40 and asked_books and it.get("intent") == "about_book":
+        # QADFIX40 (QAD 2026-11-15 case 40.1, minor): «عندكم The Great Gatsby؟ ولا بس بالعربي؟» → «ما عندي تفاصيل عن توفر النسخة الإنجليزية»
+        # while no English copy of it is in our catalogue: an English title asked on the Arabic page with only Arabic copies of the work
+        # in stock is answered «ما عندنا نسخة إنجليزية منه»
+        _en40 = [b for b in match_titles(_lat40[:2], all_books) if is_available(b)
+                 and ((b.get("language") or "ar").strip() or "ar") == "en"]
+        if not _en40 and any(is_available(b) for b in asked_books):
+            guidance += (f" لا توجد عندنا نسخة إنجليزية من «{_lat40[0].strip()}» (نسخه المتوفرة بالعربي فقط): قل ذلك بوضوح، ولا تقل إنك ما"
+                         " عندك تفاصيل عن توفر النسخة الإنجليزية.")
+            it["no_english_copy40"] = _lat40[0].strip()
     resp = (chat.respond(conv, json.dumps(facts, ensure_ascii=False), guidance, active, language)
             if language == "en" else chat.respond(conv, json.dumps(facts, ensure_ascii=False), guidance, active))
     if resp is None and missing_title:
@@ -13162,7 +18007,14 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     _logged_titles = (list(it.get("mentioned_titles") or []) + [b.get("title") for b in asked_books]
                       + [f.get("title") for f in facts] + [all_books[i]["title"] for i in shown[-8:] if i in all_books]
                       + [r.get("title") for r in it.get("references") or [] if isinstance(r, dict)])
-    for p in ([] if _q30_general else topic_phrases):
+    # INBOX1118 (library inbox 2026-11-18 §3: «قضايا اجتماعية» ×2، «الصيدلة»، «صيدلانية»، «الصين»، «الصين القديمة»): a subject was logged
+    # «موضوع ما لقينا عنه كتابًا» while the turn showed books on it (the model's own reading, a cut word, the place): with cards shown and
+    # no «ما لقيت / ما عندنا …» in the reply, the turn did answer the subject — nothing is logged for it
+    _shown18 = [i for i in resp.get("show_book_ids") or [] if i in all_books]
+    _answered18 = bool(_shown18) and not chat_rules.says_not_found(resp.get("reply") or "")
+    if _answered18 and any(p not in topics_found and p not in topics_mentioned and p not in topics_semantic for p in topic_phrases):
+        debug["topic_answered1118"] = True
+    for p in ([] if (_q30_general or _answered18) else topic_phrases):
         if (p not in topics_found and p not in topics_mentioned and p not in topics_semantic
                 and not chat_rules.phrase_is_title(p, _logged_titles)):
             open_questions.record("topic", p)
@@ -13177,6 +18029,15 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     # never past the age check (library trial, 2026-10-08)
     if it.get("ya_out30b"):
         debug["ya_unknown_out30b"] = it["ya_out30b"][:20]   # QADFIX30b
+    if _taken1115 and resp.get("show_book_ids"):
+        # QADFIX41 (case 41.1): the model chose an edition listed under another fact (its id from other_editions) — the work's card
+        _back41 = {j: k for k, v in _taken1115.items() for j in v}
+        _sb41 = []
+        for i in resp["show_book_ids"]:
+            i = _back41.get(i, i)
+            if i not in _sb41:
+                _sb41.append(i)
+        resp["show_book_ids"] = _sb41
     valid = {f["id"] for f in facts if f["available"] and f["id"] not in _cmp_ids and f["id"] not in _rejected_ids
              and f["id"] not in set(it.get("ya_out30b") or ())   # QADFIX30b: never a card, whatever path brought it
              and not (_ya_pred30b and f["id"] in all_books and _ya_pred30b(all_books[f["id"]])
@@ -13193,6 +18054,27 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                       and age_allowed(cards.get(f["id"]), pprefs.get("audience"), pprefs.get("avoid") or (),
                                       all_books.get(f["id"]), pprefs.get("reader_age"), _cartoon_id(f["id"])))
                   or f["id"] in _named_card_ok
+                  # QADFIX55b (replay of case 8.1): the life story of the person a child asked for, from the adult shelf after his age
+                  # books (Ibrahim 2026-10-22, the guidance warns) — the reply named it and its card was dropped by the child's shelf check
+                  or (f["id"] in set(it.get("kid_person55") or ()) and f["id"] in all_books
+                      and refusals_ok(all_books[f["id"]], cards.get(f["id"]), prefs, exclusions))
+                  # QADFIX55b (replay of case 48.1): the young shelves' gently spooky books offered for "nothing too scary" are not dropped
+                  # for a subgenre («رعب») their record does not carry (the model chose two, both were dropped, the reply became «nothing»)
+                  or (f["id"] in set(it.get("mild55") or ()) and f["id"] in all_books
+                      and refusals_ok(all_books[f["id"]], cards.get(f["id"]), prefs, exclusions)
+                      and age_allowed(cards.get(f["id"]), pprefs.get("audience"), pprefs.get("avoid") or (),
+                                      all_books.get(f["id"]), pprefs.get("reader_age"), _cartoon_id(f["id"])))
+                  # QADFIX56b (replay of case 11.1): the heritage figures' books (a novel on Ibn Sina for «سيرة / تاريخ») and the books that
+                  # take the side asked on an idea (a thesis novel for «فكر») are not dropped for the kind the interpreter read
+                  or (f["id"] in (set((it.get("heritage56") or [None, []])[1]) | set(it.get("angle_side56") or ())) and f["id"] in all_books
+                      and refusals_ok(all_books[f["id"]], cards.get(f["id"]), prefs, exclusions)
+                      and age_allowed(cards.get(f["id"]), pprefs.get("audience"), pprefs.get("avoid") or (),
+                                      all_books.get(f["id"]), pprefs.get("reader_age"), _cartoon_id(f["id"])))
+                  # QADFIX48 (replay of case 4.1): the longest on the subject asked, over the whole stock; refusals and the age check hold
+                  or (f["id"] in set(it.get("longest_ids48") or ()) and f["id"] in all_books
+                      and refusals_ok(all_books[f["id"]], cards.get(f["id"]), prefs, exclusions)
+                      and age_allowed(cards.get(f["id"]), pprefs.get("audience"), pprefs.get("avoid") or (),
+                                      all_books.get(f["id"]), pprefs.get("reader_age"), _cartoon_id(f["id"])))
                   # QADFIX30 #5 (replay of QAD 2026-11-07 case 17.2): a book of the young readers' shelf offered for a teenager
                   # («يد ملأى بالنجوم») is not dropped for a subgenre its record does not carry; its refusals and the age check hold
                   or (f["id"] in {x[2]["book_id"] for x in ya_added30} and f["id"] in all_books
@@ -13213,6 +18095,12 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                   # QADFIX37 (Ibrahim «ب»): a young readers' shelf book of the kind asked, in the grown-up's language, when the adult
                   # shelves hold fewer than two; the checks it passed when it was brought in hold
                   or (f["id"] in {b["book_id"] for _r, b in ya_adult37} and f["id"] in all_books and _ya_ok37(all_books[f["id"]]))
+                  # QADFIX45 (replay of case 14.1): a book recorded on the subject brought from beside the shelf the interpreter guessed
+                  # («المعادي 1942» for the WWII interest) is a card; its refusals and the age check hold
+                  or (f["id"] in set(it.get("subject_novels45") or ()) and f["id"] in all_books
+                      and refusals_ok(all_books[f["id"]], cards.get(f["id"]), prefs, exclusions)
+                      and age_allowed(cards.get(f["id"]), pprefs.get("audience"), pprefs.get("avoid") or (),
+                                      all_books.get(f["id"]), pprefs.get("reader_age"), _cartoon_id(f["id"])))
                   # QADFIX39 #1 (case 2.1): the newest / oldest winner of a prize, a novel on the young readers' shelf
                   or (f["id"] in set(it.get("prize_shelf39") or ()) and f["id"] in all_books
                       and refusals_ok(all_books[f["id"]], cards.get(f["id"]), prefs, exclusions)
@@ -13312,6 +18200,13 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
                                                   + [author_flow.display(all_books[f["id"]].get("author")) for f in facts if f["id"] in all_books])
                 if isinstance(n, str) and n.strip()}
 
+    try:
+        _subj49 = list(topic_phrases or []) + list(unsupported or [])
+    except NameError:   # (a path that never read a subject)
+        _subj49 = []
+    _subj_keys49 = {chat_rules.title_key(normalize(str(p))) for p in _subj49 + list((it.get("prefs") or {}).get("unsupported_requests") or [])
+                    if isinstance(p, str) and len(str(p).split()) >= 2}
+    _subj_keys49 = {s for s in _subj_keys49 if s} - {chat_rules.title_key(normalize(m)) for m in it.get("mentioned_titles") or []}
     def _named_in_reply(i):
         title = all_books[i].get("title") or ""
         forms = {chat_rules.title_key(title)}
@@ -13335,7 +18230,10 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
             return True
         # QADFIX15 (case 36.2): a one-word title («Atonement») counts for a book shown or chosen in this turn; a one-word
         # title of any other book stays a word of the reply («الجليد» inside «أغنية الجليد والنار»)
-        return any((len(f.split()) >= 2 or (i in _in_play and len(f) >= 5)) and (" " + f + " ") in _reply_key for f in forms)
+        # QADFIX49 (QAD 2026-11-24 case 34.3, minor): «ما لقيت هنا رواية واضحة عن تمرد الذكاء الاصطناعي» gave the card of «الذكاء الإصطناعي»
+        # (a non-fiction title from the turn before): a title written without «» that is the subject asked (or inside it) is the subject
+        return any((len(f.split()) >= 2 or (i in _in_play and len(f) >= 5)) and (" " + f + " ") in _reply_key
+                   and not any((" " + f + " ") in (" " + s + " ") for s in _subj_keys49) for f in forms)
     # QADFIX16 (QAD 2026-10-24, cases 24.2, 25.2): a book this turn's checks dropped from the model's choice, or one the reply
     # names only to rule it out, never gets its card back from being named
     # QADFIX25 (QAD 2026-10-31, case 20.2): «ولو تبي شي بالإنجليزي؟» — «A Game of Thrones» (part 1) was dropped by the checks while
@@ -13377,8 +18275,9 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
             # another work of the same title gets its card only when the reply names its author as well
             continue
         if (len(ids) < _cap32 and f["available"] and i not in ids and i in all_books and _k not in _seen_books and _named_in_reply(i)
-                and age_allowed(cards.get(i), pprefs.get("audience"), pprefs.get("avoid") or (), all_books.get(i),
-                                pprefs.get("reader_age"), _cartoon_id(i))
+                and (age_allowed(cards.get(i), pprefs.get("audience"), pprefs.get("avoid") or (), all_books.get(i),
+                                 pprefs.get("reader_age"), _cartoon_id(i))
+                     or i in set(it.get("kid_person55") or ()))   # QADFIX55b (replay of case 8.1)
                 # AUDFIX 2026-10-25: named in the reply is no way back for a kind the visitor refused in words (a book he
                 # asked about by name stays his own wish)
                 and (reason_by_id.get(i, ("", ""))[1] == "asked" or refusals_ok(all_books[i], cards.get(i), prefs, exclusions))):
@@ -13423,8 +18322,12 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         for b in all_books.values():
             if is_available(b):
                 _by_key.setdefault(chat_rules.title_key(b.get("title") or ""), []).append(b)
+        # QADFIX41 (QAD 2026-11-16 case 41.1): «الربذة: …» quoted in the reply brought back the card of the edition DECIDE1115 had
+        # listed under «الربذة: … - غلاف لين» — an edition taken into another fact is never a card of its own
+        _taken41 = {j for v in (_taken1115 or {}).values() for j in v}
         for q in _quoted:
-            hits = [b for b in _by_key.get(q, []) if b["book_id"] not in _fact_ids and b["book_id"] not in ids]
+            hits = [b for b in _by_key.get(q, []) if b["book_id"] not in _fact_ids and b["book_id"] not in ids
+                    and b["book_id"] not in _taken41]
             if len(hits) != 1 or len(q) < 4:
                 continue
             b = hits[0]
@@ -13499,9 +18402,13 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     for i in ids:
         if i in all_books:
             _wk = (chat_rules.title_key(all_books[i].get("title") or ""), author_flow.display(all_books[i].get("author")))
-            if reason_by_id.get(i, ("", ""))[1] != "asked" and _wk in _works:
+            # QADFIX41 (case 41.1): also its bindings («… - غلاف لين» beside the same title alone), as DECIDE1115 groups them
+            _wk41 = edition_key1115(all_books[i], _lang1115)
+            if reason_by_id.get(i, ("", ""))[1] != "asked" and (_wk in _works or (_wk41 and _wk41 in _works)):
                 continue
             _works.add(_wk)
+            if _wk41:
+                _works.add(_wk41)
         _ids_w.append(i)
     ids = _ids_w
     # QADFIX17 (QAD 2026-10-24, case 19.1): two parts of one series show the earlier part first («A Game of Thrones» (1) before
@@ -13605,6 +18512,13 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
             if (_cut and "«" not in _s and not re.search(r"[؟?]\s*$", _s)
                     and (not _keep or re.match(r"\s*(?:و?(?:ي|ت)(?:تناول|دور|حكي|روي|قدم|ناسب)|و?(?:هو|هي|فيه|فيها|بأسلوب|باسلوب|قصص|احداثه|أحداثه|احداثها|أحداثها))", _s))):
                 continue
+            # QADFIX42 (QAD 2026-11-17 case 23.2, medium): «كلاهما يناقش النفط لكنهما غير روائيين» stayed about the two books dropped (no card
+            # left): a sentence that speaks of «both / the two» of them goes when no card it could mean is left
+            if (_cut or len(_gone) >= 2) and "«" not in _s and len(ids[:_cap32]) < 2 and re.match(
+                    r"\s*(?:و|لكن |بس )?(?:كلاهما|كليهما|كلتاهما|كلتيهما|الاثنين|الاثنان|الاثنتين|الكتابين|الكتابان|الروايتين|الروايتان|كلهم|كلها"
+                    r"|both|the two|they both|both of them)(?:\s|$)", _s):
+                _cut = True
+                continue
             _cut = False
             _keep.append(_s)
         if _keep and len(_keep) < len(_sents) and all(re.search(r"[؟?]\s*$", x) for x in _keep):
@@ -13621,6 +18535,11 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
         if _keep and len(_keep) < len(_sents):
             # QADFIX25 (case 20.2): the sentence left first no longer follows another — «و«A Feast for Crows»…» loses its «و»
             _keep[0] = re.sub(r"^\s*و(?=«|[A-Za-z])", "", _keep[0])
+            # QADFIX52 (QAD 2026-11-27 case 36.2, medium): «أو «لغز عملية السلمندر»…» — the first sentence left keeps no joining word of the one
+            # dropped before it («أو / وأيضًا / كذلك / Or / Also»): it opens with the book, «أرشّح لك» in front when it is a bare title
+            _k52 = re.sub(r"^\s*(?:أو|او|وأيضًا|وأيضا|وايضا|أيضًا|أيضا|ايضا|كذلك|وكذلك|وعندك|و?في المقابل|بينما|Or|Also|And|As well,?)\s+", "", _keep[0])
+            if _k52 != _keep[0]:
+                _keep[0] = (("I'd suggest " if language == "en" else "أرشّح لك ") + _k52) if _k52.startswith("«") else (_k52[:1].upper() + _k52[1:])
             resp["reply"] = " ".join(_keep)
             debug["reply_trimmed"] = _gone
         # QADFIX23 (cases 15.2, 50.2): no helper names a book the reply no longer offers («قولي لي عن ألترامان»)
@@ -13654,7 +18573,38 @@ def _run_chat_once(messages, active=None, language="ar", clear_audience=False, d
     if ya_kid36:
         debug["ya_kid36"] = [b["book_id"] for _r, b in ya_kid36]   # QADFIX36 #1
     for _k38 in ("style_wish38", "set_named38", "small_long_out38",                      # QADFIX38
-                 "small_other1115", "age_first1115", "editions1115", "summary_series1115"):  # DECIDE1115
+                 "small_other1115", "age_first1115", "editions1115", "summary_series1115",   # DECIDE1115
+                 "not_won42", "series42", "shown_author42", "price_kept42", "prev_in_stock42", "other_title42",  # QADFIX42
+                 "subject_pronoun43", "which_of43", "rest43", "award_results_carried43", "pub_newest43", "series43",
+                 "price_topic43",  # QADFIX43
+                 "era_places1118", "age_up1118", "country_first1118",  # DECIDE1118
+                 "new_note_skipped1118",  # INBOX1118
+                 "longest_topic44", "story_style44",  # QADFIX44
+                 "era_lit45", "series_author45", "edition_people45", "longest_common45", "subject_novels45", "llm_ai45",
+                 "audience_carried45",   # QADFIX45
+                 "authors_named46", "publisher_they46", "century_digits46", "edition_title46", "pronoun_said46", "child_kind46",
+                 "not_translated46",  # QADFIX46
+                 "carried_author47", "shown_followup47", "longer_partial47", "publisher_left47", "female_lead47",
+                 "female_lead_ids47", "series_alias47",  # QADFIX47
+                 "work_parts48", "publisher_reply48", "longest48", "era_ruler48", "alt_title48", "famous48", "long_author48",
+                 "clarify_muhawara48",  # QADFIX48
+                 "avoid_lifted49", "collective49", "kind_record49", "all_copies49", "famous_none49", "author_count49", "qalta49",
+                 "place_subject49",  # QADFIX49
+                 "model_age_dropped50", "author_unsaid50", "prize_all50", "verb_topics50", "atmosphere50", "series_first50",
+                 "absent_both50",  # QADFIX50
+                 "pub_gaps51", "ai_context51", "ai_kind51", "stargazing51", "prize_all51", "series_unknown51", "short_author51",
+                 "read_named51", "near_pages51",  # QADFIX51
+                 "era52", "school_young52", "subject_kept52", "film_award52", "like_kind52", "lang_lifted52", "same_age52",
+                 "cuisine52", "off_subject52", "same_subject52", "near_ceiling52",  # QADFIX52
+                 "school_adult_out53", "school_kept_out53", "young_first53", "award_country53", "kind_words53", "short_author53",
+                 "near_price53", "mood_short53", "title_subject53", "fuzzy_author53", "near_pages53", "title_absent53",  # QADFIX53
+                 "price_phrase54", "near_pages54", "compare_limit54", "football54", "field54", "examples54", "new_gen54", "teen_adult54", "too_young54", "pronoun_title54", "read_after54",  # QADFIX54
+                 "kept55", "very_short55", "angle55", "kid_person55", "examples55", "author_famous55", "teen_kind55", "era_poet55", "mild55", "angle_carried55",  # QADFIX55
+                 "adjective_names56", "kid_person56", "angle56", "angle_subject56", "angle_kinds56", "angle_side56", "heritage56",
+                 "edition_held56", "age_held56", "longest_all56", "activity_last56",  # QADFIX56
+                 "ya_subject57", "kind57", "burnout57", "copy_of_it57", "liked57", "liked_author57", "quality57", "less_known57",
+                 "shortest_all57", "shorter_than57", "lang_first57", "series_kind57", "gift_cheap57", "angle_rank57", "honesty57",
+                 "calm57", "kid_person_first57", "liked57_t"):  # QADFIX57
         if it.get(_k38):
             debug[_k38] = it[_k38]
     if ya_adult37 or it.get("adult_kind37") is not None:
@@ -13866,6 +18816,34 @@ def _english_reply(res):
     return bool(text) and bool(re.search(r"[A-Za-z]", bare)) and not re.search(r"[\u0600-\u06FF]", bare)
 
 
+_PRONOUN54 = re.compile(r"(?:^| )\S{2,}(?:ها|ه)(?: |$)|(?:^| )(?:it|its|it s|that one|this one)(?: |$)")
+
+
+def _titles_in54(text, all_books):
+    """The in-stock titles (of three letters or more) written whole in a text."""
+    t = " " + " ".join(normalize(re.sub(r"[«»\"'؟?!.،,:]", " ", text or "")).split()) + " "
+    out = set()
+    for b in all_books.values():
+        k = " ".join(normalize(re.sub(r"[«»\"'؟?!.،,:]", " ", b.get("title") or "")).split())
+        if len(k) >= 5 and (" " + k + " ") in t:
+            out.add(k)
+    return out
+
+
+def _pronoun_title_swap54(last, rewrite, user_texts, all_books):
+    """QADFIX54 (case 20.2): the latest message names no title and points with a pronoun («كم سعرها؟»), an earlier message of the visitor
+    named a title, and the second look's rewrite names another title the visitor never wrote -> True (the rewrite is not his meaning)."""
+    if not _PRONOUN54.search(" " + " ".join(normalize(last or "").split()).lower() + " ") or _titles_in54(last, all_books):
+        return False
+    said = set()
+    for u in user_texts[:-1]:
+        said |= _titles_in54(u, all_books)
+    if not said:
+        return False
+    new = _titles_in54(rewrite, all_books) - said
+    return bool(new) and not (_titles_in54(rewrite, all_books) & said)
+
+
 def _run_chat_looked(messages, active=None, language="ar", clear_audience=False, drop_context=None):
     first = _run_chat_once(messages, active, language, clear_audience, drop_context)
     try:
@@ -13895,6 +18873,25 @@ def _run_chat_looked(messages, active=None, language="ar", clear_audience=False,
                 # «هدية لصديقتي تحب الطبخ والسفر» is not a request for «عبد الرحمن سفر»: with no author asked for, a word of
                 # the message that happens to be a family name is not read as one (QADFIX4 re-run, case 40.1)
                 tried.append(dict(r, skipped="ordinary word, no author asked"))
+                continue
+            if (r.get("rewrite") and adult_said(str(r["rewrite"])) and not adult_said(last)
+                    and any(detect_audience(normalize(c["content"])) or chat_rules.ages_in(c["content"]) or chat_rules.grade_ages(c["content"])
+                            for c in conv if c["role"] == "user")):
+                # QADFIX53 (case 14.2): a rewrite that brings in a grown-up reader the visitor never named, after a child or a pupil, is
+                # not his meaning (the girl of the 9th grade was dropped and adult novels came)
+                tried.append(dict(r, skipped="adds an adult reader"))
+                continue
+            if r.get("rewrite") and _pronoun_title_swap54(last, str(r["rewrite"]), [c["content"] for c in conv if c["role"] == "user"], all_books):
+                # QADFIX54 (QAD 2026-11-29 case 20.2, medium): «الطنطوريه موجوده؟» → (the reply named «الطنطورية» and «حجر دافئ») → «كم سعرها؟»
+                # → the rewrite «كم سعر «حجر دافئ»؟» gave the other book's price: a pronoun points at the book the visitor named himself
+                tried.append(dict(r, skipped="pronoun: the book the visitor named"))
+                continue
+            _ex1 = (first.get("_debug") or {}).get("examples54") or []
+            if (r.get("rewrite") and _ex1 and first.get("books")
+                    and not any(" ".join(normalize(x).split()) in " ".join(normalize(str(r["rewrite"])).split()) for x in _ex1)):
+                # QADFIX54 (replay of case 46.1): the first answer found «سيرة أبي علي بن سينا» for «مثل ابن سينا أو الخوارزمي», then the topic
+                # rewrite «سير علماء المسلمين القدامى» dropped the names and the books on them: the people the visitor named stay
+                tried.append(dict(r, skipped="drops the examples named"))
                 continue
             found = _sl_find(r, all_books)
             tried.append(dict(r, found=found[:6]))

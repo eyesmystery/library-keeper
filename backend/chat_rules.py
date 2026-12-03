@@ -40,6 +40,13 @@ _add("عشر عشرة ten", 10)
 _add("احدعشر احدعش eleven", 11)
 _add("اثنعشر اثنعش twelve", 12)
 _add("خمسطعش خمسة_عشر fifteen", 15)
+# QADFIX55: the other spoken teens
+_add("ثلاثطعش ثلطعش thirteen", 13)
+_add("اربعطعش أربعطعش fourteen", 14)
+_add("ستطعش sixteen", 16)
+_add("سبعطعش seventeen", 17)
+_add("ثمنطعش ثمانطعش eighteen", 18)
+_add("تسعطعش nineteen", 19)
 _add("عشرين عشرون twenty", 20)
 _add("ثلاثين ثلاثون thirty", 30)
 _add("أربعين أربعون forty", 40)
@@ -90,13 +97,38 @@ def num_canon(text):
         pre, val = nt
         j = i + 1
         while j < len(toks):
-            nx = _num_token(toks[j])
-            if nx is None or nx[0] != "و":
+            # QADFIX55 (QAD 2026-11-30 case 2.2, grave; the number family's return): the compound numbers a visitor writes — «ثلاث مية» /
+            # "two hundred" (a multiplier), «ثلاثة آلاف», «مية وخمسة وعشرين» / «ميتين وخمسة وعشرين» (units before tens after the hundreds),
+            # "two hundred and fifty" / "twenty five" (English, no «و») — are one number, as «ميتين وخمسين» / «ألف وخمسمية» already were
+            tok, step = toks[j], 1
+            _en = toks[i].isascii() and not toks[i].isdigit()
+            if _en and tok == "and" and j + 1 < len(toks) and val >= 100:
+                tok, step = toks[j + 1], 2
+            if tok in ("الاف", "الف", "thousand") and (2 if not _en else 1) <= val <= 99 and not pre and (val < 10 or j == i + 1):
+                val *= 1000
+                j += step
+                continue
+            nx = _num_token(tok)
+            if nx is None:
                 break
-            if ((val < 10 and 20 <= nx[1] < 100 and nx[1] % 10 == 0) or (100 <= val and nx[1] < 100 and val % 100 == 0)
-                    or (1000 <= val and nx[1] < 1000 and val % 1000 == 0)):   # QADFIX27: «ألف وخمسمية» = 1500
-                val += nx[1]
-                j += 1
+            joined = nx[0] == "و" or (_en and nx[0] == "" and tok.isascii() and not tok.isdigit())
+            if nx[0] == "" and nx[1] == 100 and 2 <= val <= 9 and (_en or not tok.isdigit()) and not tok.isdigit():
+                val *= 100   # «ثلاث مية»، "three hundred"
+                j += step
+                continue
+            if not joined:
+                break
+            v = nx[1]
+            if 1 <= v <= 9 and val >= 1000 and j + step < len(toks):
+                _h = _num_token(toks[j + step])
+                if _h == ("", 100) and not toks[j + step].isdigit():
+                    v, step = v * 100, step + 1   # «ألف وثلاث مية»، "one thousand five hundred"
+            if ((val % 100 in range(1, 10) and 20 <= v < 100 and v % 10 == 0)            # «خمسة وعشرين»، «مية وخمسة وعشرين»
+                    or (_en and val % 100 in range(20, 100, 10) and 1 <= v <= 9)          # "twenty five", "two hundred twenty five"
+                    or (100 <= val and v < 100 and val % 100 == 0)
+                    or (1000 <= val and v < 1000 and val % 1000 == 0)):   # QADFIX27: «ألف وخمسمية» = 1500
+                val += v
+                j += step
             else:
                 break
         out.append(pre + str(val))
@@ -191,6 +223,46 @@ def latin_titles(message, all_books, limit=2):
 # ---------------------------------------------------------------------------
 # A series by its name alone («ثلاثية القاهرة»، «رباعية نابولي») and «الجزء الثاني» of a book
 # ---------------------------------------------------------------------------
+# QADFIX47 (QAD 2026-11-22 case 46.1, medium): «عندكم اغنية الجليد والنار؟ من وين ابدأ؟» → «مو متوفرة» at first, then parts 1 and 5 only,
+# while its five parts are in stock under the series_name «A Song of Ice and Fire» (English copies). The Arabic name the series is published
+# under in Arabic (only well-known published names; no transliteration made up) is that series
+SERIES_ALIASES47 = {
+    "A Song of Ice and Fire": ("أغنية الجليد والنار", "اغنية الجليد و النار", "أغنية الثلج والنار"),
+    "The Maze Runner": ("عداء المتاهة", "عدّاء المتاهة", "العداء في المتاهة"),
+    "Percy Jackson and the Olympians": ("بيرسي جاكسون", "بيرسي جاكسون والأولمبيون", "برسي جاكسون"),
+    "Foundation": ("ثلاثية الأساس", "سلسلة الأساس", "ثلاثية المؤسسة"),
+}
+
+
+def series_alias47(mention):
+    """QADFIX47 (case 46.1): «أغنية الجليد والنار» / «سلسلة أغنية الجليد والنار» -> "A Song of Ice and Fire"; else None."""
+    k = " ".join(strip_al(x) for x in title_key(mention).split() if strip_al(x) not in _SERIES_WORDS32)
+    for name, aliases in SERIES_ALIASES47.items():
+        for a in aliases:
+            ka = " ".join(strip_al(x) for x in title_key(a).split() if strip_al(x) not in _SERIES_WORDS32)
+            if ka and k == ka and len(ka.split()) >= 2:
+                return name
+    return None
+
+
+# QADFIX48 (QAD 2026-11-23 case 33.1, medium): «الغريب ولا المسخ؟» → Lavant's «المسخ الصغير» instead of Kafka's «التحول» (684): a known
+# work by the other titles of its Arabic translations. Each entry: the title as our stock has it, its author's family name (the alias
+# counts only when a stocked book with that title is by him), and the other titles it is known by. Closed list, well-known works only.
+WORK_ALIASES48 = [
+    ("التحول", "كافكا", ("المسخ", "الانمساخ", "المسخ لكافكا", "التحول لكافكا", "Metamorphosis", "The Metamorphosis")),
+    ("العجوز والبحر", "همنغواي", ("الشيخ والبحر",)),
+    ("الشيخ والبحر", "همنغواي", ("العجوز والبحر",)),
+    ("مزرعة الحيوان", "أورويل", ("مزرعة الحيوانات",)),
+    ("مزرعة الحيوانات", "أورويل", ("مزرعة الحيوان",)),
+]
+
+
+def work_alias48(mention):
+    """QADFIX48 (case 33.1): «المسخ» -> [("التحول", "كافكا")]; «الشيخ والبحر» -> [("العجوز والبحر", "همنغواي")]; else []."""
+    k = title_key(mention)
+    return [(t, au) for t, au, aliases in WORK_ALIASES48 if k and any(title_key(a) == k for a in aliases)]
+
+
 def series_books(mention, all_books):
     mw = {w for w in (strip_al(x) for x in title_key(mention).split()) if w not in _T_STOP}
     if len(mw) < 2:
@@ -264,6 +336,71 @@ def part_asked(text):
     return "all" if _ALL.search(t) else None
 
 
+# QADFIX50 (QAD 2026-11-25 cases 46.2–46.3, medium): «طيب ارسين لوبين وش الجزء الأول منه؟» / «وش اول كتاب صدر لأرسين لوبين عندكم؟» →
+# «ما عندي تفاصيل أكيدة» twice, while «أرسين لوبين اللص الظريف» (1907, the first collection) is in stock: a series of ours named in the
+# message (its series_name, or the title of a book that carries it) and its first part asked — by series_position, else by the year the
+# work first came out, never from the shown cards of another series
+_FIRST50 = re.compile(r"(?:^| )(?:اول|اولي|الاول|الاولي) (?:كتاب|جزء|روايه|اصدار|عمل|قصه|مغامره|مجموعه)(?: |$)"
+                      r"|(?:^| )(?:الجزء|الكتاب|الاصدار|العمل) (?:ال)?(?:اول|اولي)(?: |$)|(?:^| )(?:بدايه|بدايتها|بدايته) (?:ال)?سلسله(?: |$)"
+                      r"|(?:^| )(?:من وين|من فين|بايش|باي|بأي) (?:ابدا|ابدأ|ابدء)(?: |$)|first (?:book|part|volume|one|novel|in the series)|where (?:do|should) i start"
+                      # QADFIX51 (QAD 2026-11-26 case 9.1): «وش أول وحدة فيها؟»، «أولها»، «أول رواية فيها»، «أول مجلد»
+                      r"|(?:^| )(?:اول|اولي) (?:وحده|واحد|مجلد|حلقه|روايه فيها|وحده فيها|واحد فيها)(?: |$)|(?:^| )[وف]?(?:اولها|اوله|اولاها)(?: |$)"
+                      r"|which (?:one|book) (?:comes|is) first")
+
+
+def first_asked50(text):
+    return bool(_FIRST50.search(" " + " ".join(normalize(re.sub(r"[؟?!.،,«»()]", " ", text or "")).split()) + " "))
+
+
+def series_named50(text, all_books):
+    """-> (series name, [its books]) for a series of ours named in the text («أرسين لوبين»، «لأرسين لوبين»), else None. The books are
+    those with that series_name, and those whose title carries the name with no series recorded."""
+    raw = title_key(text).split()
+    ws = [strip_al(w) for w in raw]
+
+    def _said(sw):
+        n = len(sw)
+        for i in range(len(ws) - n + 1):
+            first = {ws[i]} | ({strip_al(raw[i][1:])} if raw[i][:1] in "لوبف" and len(raw[i]) > 4 else set())
+            if sw[0] in first and ws[i + 1:i + n] == sw[1:]:
+                return True
+        return False
+    names = {}
+    for b in all_books.values():
+        s = (b.get("series_name") or "").strip()
+        if s:
+            names.setdefault(s, []).append(b)
+    best = None
+    for s, bs in names.items():
+        sw = [strip_al(w) for w in title_key(s).split() if strip_al(w) not in _SERIES_WORDS32]
+        sk = " ".join(sw)
+        if not sw or (len(sw) < 2 and len(sk) < 5):
+            continue
+        if _said(sw):
+            if not best or len(sk) > len(best[2]):
+                best = (s, bs, sk)
+    if not best:
+        return None
+    s, bs, sk = best
+    ids = {b["book_id"] for b in bs}
+    bs = bs + [b for b in all_books.values() if b["book_id"] not in ids and not b.get("series_name")
+               and (" " + sk + " ") in (" " + " ".join(strip_al(w) for w in title_key(b.get("title")).split()) + " ")]
+    return s, bs
+
+
+def first_of_series50(books):
+    """The first part of a series' books in stock first: series_position 1, else the earliest year the work first came out (only when
+    the years say it — the earliest one known and earlier than every other known) -> (book, "position" | "year") or None."""
+    avail = [b for b in books if _avail(b)] or list(books)
+    pos1 = [b for b in avail if b.get("series_position") == 1]
+    if pos1:
+        return sorted(pos1, key=lambda b: b["book_id"])[0], "position"
+    yrs = sorted((b.get("original_year"), b["book_id"], b) for b in avail if isinstance(b.get("original_year"), int))
+    if yrs and (len(yrs) == 1 or yrs[0][0] < yrs[1][0]):
+        return yrs[0][2], "year"
+    return None
+
+
 def series_others(anchor, all_books):
     """The other books of the anchor's series in our records (by series_name, or catalogued under the first
     part's title), in reading order."""
@@ -297,7 +434,13 @@ def next_part(anchor, want, all_books):
 # ---------------------------------------------------------------------------
 # QADFIX12 #10 (QAD 2026-10-22, case 44.2): the number stands on its own («٢٥ ريال»، «بـ٢٥ ريال»), never inside a word:
 # Arabizi «a2sar» (أقصر) is not «2 sar»
-_PRICE = re.compile(r"(?:^|(?<=\s))[وبل]?(\d{1,4})\s*(?:ريال|ريالات|ر س|sar|sr|riyal|riyals)(?:\s|$)")
+_PRICE = re.compile(r"(?:^|(?<=\s))[وبل]?(\d{1,4})\s*(?:ريال|ريالات|ر س|sar|sr|riyal|riyals)(?:\s|$)"
+                    # QADFIX42 (QAD 2026-11-17 case 32.2, grave): «بس أبي شي سعره أقل من ٥٠» — a price word, a limit word and a number with
+                    # no «ريال» is the price limit too (it was a subject «السعر أقل من ٥٠», no limit applied)
+                    r"|(?:^| )[وب]?(?:ال)?(?:سعر|سعره|سعرها|اسعار|اسعارها|اسعاره|بسعر|price|priced|prices|costs?|budget|ميزانيتي|ميزانيه)"
+                    r" (?:يكون |يصير |ما |لا |يجي |تكون )?(?:اقل من|اقل|تحت|دون|ما يتعدي|ما يتجاوز|ما يزيد عن|ما يزيد على|يتعدي|يتجاوز"
+                    r"|لا يتجاوز|لا يزيد عن|لا يزيد على|لا يزيد علي|ما يزيد علي|حدود|بحدود|في حدود|الى|الي|لين|under|below|less than|up to|max|maximum|within)"
+                    r" [وبل]?(\d{1,4})(?! ?(?:صفحه|صفحات|page|pages|سنه|سنين|سنوات|عام|years?|كتب|كتاب|books?))(?:\s|$)")
 _PRICE_ANY = re.compile(r"(?:اي|مو مهم|مب مهم|مو شرط|ما يهم|ما يهمني) (?:ال)?(?:سعر|اسعار)|السعر (?:مو مهم|ما يهم|مب مهم)"
                         r"|any price|price (?:doesn t|does not) matter")
 # QADFIX31 #1 (QAD 2026-11-08 case 1.3, grave): «وأغلى كتاب أطفال؟» after two turns → «ما أقدر أحدد أغلى كتاب أطفال» — a superlative
@@ -318,6 +461,88 @@ def dearest_asked(text):
     return bool(_DEAREST.search(t))
 
 
+# QADFIX53 (QAD 2026-11-28 cases 49.2–49.3, grave; the QADFIX33 49.2 family): after «هدية بعشرين ريال», «طيب وأغلى شي ممكن بحدود ٥٠؟» →
+# «the dearest is 11.99» (the 20 of the first message stayed: «بحدود ٥٠» with no «ريال» was no price). A limit word and a number with no
+# «ريال» is the price too when the message speaks of a price (أغلى / أرخص / سعر / ميزانية) or a price limit is already in force and
+# nothing in it is pages, an age or years; the new figure replaces the old one
+_PRICE_BARE53 = re.compile(r"(?:^| )(?:بحدود|حدود|في حدود|حوالي|حوال|تقريبا|يقارب|قرابه|بقرابه|ما يتعدي|ما يتجاوز|ما يزيد عن|ما يزيد علي"
+                           r"|اقل من|تحت|دون|لين|الي|around|about|roughly|approximately|under|below|up to|max|within)"
+                           r" [وبل]?(\d{1,4})(?! ?(?:كتب|كتاب|books?|نسخ|نسخه))(?:\s|$)"
+                           r"|(?:^| )[وب](\d{1,4}) (?:تقريبا|او اقل|وتحت|او تحت|بالكثير|كحد اقصي|max)(?:\s|$)")
+_NOT_PRICE53 = re.compile(r"صفحه|صفحات|(?:^| )ص(?: |$)|pages?|(?:^| )(?:سنه|سنين|سنوات|عام|عمره|عمرها|عمر|years?|old|جزء|اجزاء)(?: |$)")
+_ABOUT53 = re.compile(r"(?:^| )(?:بحدود|حدود|في حدود|حوالي|حوال|تقريبا|يقارب|قرابه|بقرابه|around|about|roughly|approximately)(?: |$)")
+
+
+# QADFIX54 (QAD 2026-11-29 cases 5.2–5.3, grave; back from QADFIX53 49.2): after «ميزانيتي ٣٠ ريال», «طيب لو أزيد لحدود ستين؟» and «وأغلى
+# شي تحت الستين؟» kept the 30 (the dearest shown 29.99 while 38 diwans 30–60 were in stock): «لحدود / لحد / إلى حد / لين / حتى / نحو /
+# أزيد لـ N» are limit words too, and a number word with «ال» after a limit word («تحت الستين»، «بحدود الخمسين»، «لين المية») is that number
+_PRICE_BARE54 = re.compile(r"(?:^| )(?:لحدود|للحدود|لحد|للحد|الي حد|الي حدود|حد|حتي|لغايه|نحو|بنحو|اقصاه|اقصي شي|بالكثير"
+                           r"|(?:ازيد|ازود|ارفع|اوصل|نزيد|نرفع|نوصل)(?: (?:الميزانيه|ميزانيتي|السعر|المبلغ))?(?: (?:الي|لين|حتي|لحد|لحدود|ل))?)"
+                           r" [وبل]?(\d{1,4})(?! ?(?:كتب|كتاب|books?|نسخ|نسخه))(?:\s|$)")
+_LIMIT_PREV54 = {"بحدود", "حدود", "تحت", "دون", "لين", "حتي", "الي", "لحدود", "للحدود", "حد", "لحد", "للحد", "حوالي", "تقريبا", "نحو", "بنحو",
+                 "يقارب", "قرابه", "بقرابه", "يتجاوز", "يتعدي", "تتجاوز", "تتعدي", "ل", "under", "around", "about", "below"}
+
+
+def _price_al54(t):
+    """QADFIX54: «تحت الستين» → «تحت 60» (a number word with «ال / بال / لل» right after a limit word)."""
+    toks = t.split()
+    for k in range(1, len(toks)):
+        w = toks[k]
+        for pre, keep in (("بال", "ب"), ("لل", "ل"), ("ال", "")):
+            if w.startswith(pre) and w[len(pre):] in _NUM and _NUM[w[len(pre):]] >= 10 and (
+                    toks[k - 1] in _LIMIT_PREV54 or (toks[k - 1] in ("من", "عن") and k >= 2 and toks[k - 2] in ("اقل", "يزيد", "تزيد", "اكثر"))):
+                toks[k] = keep + str(_NUM[w[len(pre):]])
+                break
+    return " ".join(toks)
+
+
+def _bare_price53(t, in_force):
+    """QADFIX53: the number of «بحدود ٥٠» / «ب٤٠ تقريبا» / «تحت ١٠٠» with no «ريال», when the message is about the price
+    (QADFIX54: «لحدود ستين»، «تحت الستين»، «لو أزيد لـ٦٠»)."""
+    if not (in_force or _PRICE_WORD.search(t)) or _NOT_PRICE53.search(t):
+        return []
+    t = _price_al54(re.sub(r"(?<!\S)[وف](تحت|بحدود|حدود|لحدود|لحد|حتي|لين|دون|حوالي|نحو)(?=\s)", r"\1", t))
+    found = [(m.start(), int(m.group(1) or m.group(2))) for m in _PRICE_BARE53.finditer(t)]
+    found += [(m.start(), int(m.group(1))) for m in _PRICE_BARE54.finditer(t)]
+    return [n for _s, n in sorted(found)]
+
+
+def price_from_phrases54(phrases, last_msg):
+    """QADFIX54 (case 5.2, a second reader): the interpreter wrote the new budget as a phrase («الميزانية نحو ٦٠ ريال») while the
+    visitor's words were not read -> that figure when the same number is in the visitor's latest message (digits or words), else None.
+    A floor («أكثر من ٦٠»), pages, ages and years are never one."""
+    t = _price_al54(" ".join(num_canon(re.sub(r"[؟?!.،,]", " ", last_msg or "")).split()))
+    if _NOT_PRICE53.search(t):
+        return None
+    said = {int(x) for x in re.findall(r"\d{1,4}", t)}
+    for ph in phrases or ():
+        p = _price_al54(" ".join(num_canon(ph).split()))
+        if not is_price_phrase(p) or _NOT_PRICE53.search(p) or re.search(r"(?:^| )(?:اكثر|فوق|اعلي|over|more|above|at least)(?: |$)|بين|between", p):
+            continue
+        ns = [int(x) for x in re.findall(r"\d{1,4}", p)]
+        if len(ns) == 1 and ns[0] in said and ns[0] > 0:
+            return ns[0]
+    return None
+
+
+def price_about53(user_messages):
+    """QADFIX53 (case 49.3): «بأربعين ريال تقريبا» / «بحدود ٥٠» / "around 40" in the latest message -> that figure (the books nearest
+    under it come first; it stays the ceiling), else None."""
+    if not user_messages:
+        return None
+    t = " ".join(num_canon(user_messages[-1]).split())
+    lim, _c = price_wish(user_messages)
+    if not _ABOUT53.search(t):
+        # QADFIX54 (case 5.2): «طيب لو أزيد لحدود ستين؟» raises the budget — the books the raise brings within reach (nearest under the new
+        # figure) come first, as for «about N»; a lower figure («تحت ٢٠») is a plain ceiling
+        prev, _c0 = price_wish(user_messages[:-1])
+        if not (lim and prev and lim > prev and re.search(
+                r"(?:^| )(?:لحدود|للحدود|لحد|الي حد|حدود|حتي|لين|ازيد|ازود|ارفع|اوصل|نزيد|نرفع|اقدر|ممكن|up to|raise|stretch|go up)(?: |$)", t)):
+            return None
+    nums = [int(m.group(1) or m.group(2)) for m in _PRICE.finditer(t)] or _bare_price53(t, True)
+    return lim if lim and nums and lim == nums[-1] else None
+
+
 def price_wish(user_messages):
     """-> (the most the visitor wants to pay, or None; whether the latest message asks for the cheapest).
     The limit stays until the visitor lifts it («مو مهم السعر») or names another."""
@@ -326,7 +551,7 @@ def price_wish(user_messages):
         t = " ".join(num_canon(text).split())
         if _PRICE_ANY.search(t):
             limit = None
-        nums = [int(m.group(1)) for m in _PRICE.finditer(t)]
+        nums = [int(m.group(1) or m.group(2)) for m in _PRICE.finditer(t)] or _bare_price53(t, limit is not None)
         if nums:
             limit = max(nums) if re.search(r"(?:^| )(?:بين|between)(?: |$)", t) else nums[-1]
     last = " ".join(normalize(user_messages[-1] if user_messages else "").split())
@@ -343,8 +568,9 @@ def is_price_phrase(phrase):
     return bool(_PRICE_WORD.search(" ".join(normalize(phrase).split())))
 
 
-_SHORTEST = re.compile(r"(?:^| )[وفب]?(?:ال)?اقصر(?: |$)|(?:^| )(?:shortest|shorter)(?: |$)")   # QADFIX31 #1: «وأقصر»
-_SUPERLATIVE = re.compile(r"الاقصر|اقصر (?:كتاب|روايه|قصه|شي|واحد|وحده|عمل|ديوان)|shortest")
+# (QADFIX51, QAD 2026-11-26 case 4.2: «وش أقصرهم؟» / «أقصرها» / «أقصرهن» — the shortest of them, a superlative)
+_SHORTEST = re.compile(r"(?:^| )[وفب]?(?:ال)?اقصر(?:هم|ها|هن|هما)?(?: |$)|(?:^| )(?:shortest|shorter)(?: |$)")   # QADFIX31 #1: «وأقصر»
+_SUPERLATIVE = re.compile(r"الاقصر|اقصر (?:كتاب|روايه|قصه|شي|واحد|وحده|عمل|ديوان)|اقصر(?:هم|ها|هن|هما)(?: |$)|shortest")
 # QADFIX32 #2 (QAD 2026-11-09 case 1.1, the other side of «أضخم»): «أنحف كتاب»، «أصغر رواية حجمًا»، «أقل عدد صفحات»، "thinnest" — the
 # shortest («أصغر» alone is not: «أصغر قارئ»، «للأصغر سنًا»; «أقل من ١٠٠ صفحة» is a page limit)
 _SHORTEST32 = re.compile(r"(?:^| )[وفب]?(?:ال)?(?:انحف|انحفها|انحفهم)(?: |$)"
@@ -570,9 +796,94 @@ def ya_shelf_said(text):
     return bool(_YA_SHELF30.search(t))
 
 
+# QADFIX54 (QAD 2026-11-29 case 46.1, grave): «فيه سيرة لعالم مسلم قديم مثل ابن سينا أو الخوارزمي؟» → «no biography» + Ammonius, while
+# «سيرة أبي علي بن سينا» (1745), «ابن سينا أو الطريق إلى أصفهان» (670) and «ابن رشد سيرة وفكر» (5517) are in stock: the people named after
+# «مثل / زي / كـ / مثلا / such as / like» are examples of the subject asked — their names are searched too
+_EXAMPLE_LEAD54 = re.compile(r"(?:^| )(?:مثل|مثلا|مثلاً|زي|كمثل|امثال|أمثال|من امثال|من أمثال|على غرار|علي غرار|such as|like|e g|for example)\s+(.+)$")
+_EXAMPLE_NAME54 = re.compile(r"^(?:(?:ابن|بن|ابو|ابي|ابا|ام) \S{2,}(?: (?:ال)?\S{2,})?|ال\S{3,}(?:ي|ى)|(?:ibn|abu|al) \S{2,})$")
+
+
+# QADFIX55 (QAD 2026-11-30 case 5.1, medium; QADFIX54 46.1 only in part): «كتاب يعرّفني بفلاسفة اليونان، مثلا سقراط وأفلاطون» → Ammonius +
+# «الفلاسفة والحب» while «أربع وعشرون ساعة من حياة سقراط» (3178) and «جمهورية أفلاطون» (775) are in stock — only «ابن / أبو / الـ…ي» names
+# were read. After a word for a kind of people («فلاسفة / علماء / شعراء / مفكرين / قادة / لاعبين / philosophers …»), any name the
+# records know (an author record, or a word our books' records carry: `known`) is an example too
+_PERSON_CAT55 = re.compile(r"(?:^| )[وبل]?(?:ال)?(?:فلاسفه|فيلسوف|فلاسفتها|علماء|عالم|عالمه|شعراء|شاعر|شاعره|مفكرين|مفكر|مفكرون|ادباء|اديب|روائيين"
+                           r"|قاده|قائد|زعماء|زعيم|ملوك|ملك|خلفاء|خليفه|صحابه|رحاله|مستكشفين|رسامين|رسام|فنانين|فنان|موسيقيين|لاعبين|لاعب|نجوم"
+                           r"|شخصيات|عظماء|مخترعين|مخترع|اطباء|طبيب|فلاسفه|حكماء|حكيم|انبياء|نبي|قديسين"
+                           r"|philosophers?|scientists?|poets?|thinkers?|writers?|leaders?|kings?|explorers?|painters?|artists?|composers?|players?"
+                           r"|inventors?|figures|people|prophets?)(?: |$)")
+
+
+def example_names54(text, known=None):
+    """«مثل ابن سينا أو الخوارزمي» -> ["ابن سينا", "الخوارزمي"]: names given as examples (ابن / أبو … or a «الـ…ي» name).
+    QADFIX55: with `known` (a name -> bool from the records) and a word for a kind of people before «مثل / مثلا»: «فلاسفة اليونان، مثلا سقراط
+    وأفلاطون» -> ["سقراط", "افلاطون"]."""
+    t = " ".join(normalize(re.sub(r"[؟?!.،,؛]", " ", text or "")).split()).lower()
+    m = _EXAMPLE_LEAD54.search(t)
+    if not m:
+        return []
+    _cat55 = bool(known) and bool(_PERSON_CAT55.search(t[:m.start()] + " "))
+    out = []
+    for part in re.split(r" (?:او|أو|و|or|and|ولا) |(?:^| )و(?=(?:ابن|ابو|ال)\S)|(?<=\S) و(?=\S{3,})", " " + m.group(1) + " "):
+        part = " ".join(part.split()[:3])
+        for k in (3, 2, 1):
+            cand = " ".join(part.split()[:k])
+            if _EXAMPLE_NAME54.match(cand):
+                out.append(cand)
+                break
+            if _cat55 and k <= 2 and len(cand) >= 3 and all(w not in _EXAMPLE_STOP55 for w in cand.split()) and known(cand):
+                out.append(cand)
+                break
+    return list(dict.fromkeys(out))[:3]
+
+
+_EXAMPLE_STOP55 = {normalize(w) for w in "كتاب كتب روايه روايات شي شيء مثلا مثل زي يعني وغيرهم وغيرها غيرهم الخ etc the a an and or".split()}
+
+
+# QADFIX54 (QAD 2026-11-29 case 49.1, grave; QADFIX25 2.1 family back): «رواية لكاتبة سعودية من الجيل الجديد» → «ما لقيت» and no card
+# («الجيل الجديد» a subject found in no book emptied the candidates) while «خمسة أصدقاء أحدهم جثة» (2025), «الجوالون» (2025), «بنت عطشة»
+# (2025) and «عمة آل مشرق» (2024) are in stock: a new generation of writers is how recent the writing is (the newest books first; we record
+# no writer's age), never a subject
+_NEW_GEN54 = re.compile(r"(?:^| )(?:من )?(?:ال)?جيل (?:ال)?(?:جديد|حالي|شاب|صاعد|الجديد|الحالي|الشاب|الصاعد)(?: |$)|(?:^| )(?:ال)?جيل (?:ال)?شباب(?: |$)"
+                        r"|(?:^| )[لو]?(?:ال)?(?:كاتبه|كاتب|روائيه|روائي|روائيات|كاتبات|اقلام|الاقلام|اصوات|الاصوات|مؤلفه|ادباء|اديبه|شاعره|شاعر|كتاب ?شباب) "
+                        r"(?:[^ ]+ )?(?:ال)?(?:شابه|شاب|شباب|شابات|صاعده|صاعد|صاعدات|الصاعده|الجديده|جديده|جدد|الجدد|حديثه|معاصره|معاصرين|معاصرات)(?: |$)"
+                        r"|new generation|young (?:writers?|authors?|novelists?|women writers?|voices?)|emerging (?:writers?|authors?|voices?)|new voices?"
+                        r"|contemporary (?:writers?|authors?|women)")
+
+
+def new_generation54(text):
+    """«من الجيل الجديد»، «كاتبة شابة»، «الأقلام الجديدة»، "young writers", "the new generation" -> True."""
+    t = " ".join(normalize(re.sub(r"[؟?!.،,]", " ", text or "")).split()).lower()
+    return bool(_NEW_GEN54.search(t))
+
+
+def read_after54(title, text):
+    """QADFIX54 (case 30.2): «وبعد الغريب وش أقرا؟»، «بعد ما خلصت الغريب»، "what should I read after The Stranger" — the title is the book
+    already read, the next one is asked -> True."""
+    k = " ".join(normalize(re.sub(r"[«»\"'؟?!.،,:]", " ", title or "")).split()).lower()
+    t = " " + " ".join(normalize(re.sub(r"[«»\"'؟?!.،,:]", " ", text or "")).split()).lower() + " "
+    if len(k) < 3:
+        return False
+    return bool(re.search(r" [وف]?(?:بعد|after) (?:ما |ما اخلص |ما خلصت |ما قريت |ما قرات |ما انهيت |قراءه |reading |finishing |i finish |i read )?"
+                          r"(?:(?:روايه|كتاب|the book|the novel) )?(?:the )?" + re.escape(k) + r" ", t)) and not title_refused(title, text)
+
+
+def shorter_than_number54(text):
+    """QADFIX54: «أقصر من ١٥٠ صفحة»، "shorter than 200 pages" (a number of pages after «أقصر من»; «أقصر وحدة … أقل من ٢٠٠» keeps its
+    superlative) -> True."""
+    t = " ".join(num_canon(re.sub(r"[؟?!.،,]", " ", text or "")).split()).lower()
+    if not re.search(r"(?:^| )[وفب]?(?:اقصر من|shorter than) \d{2,4}(?: |$)", t):
+        return False
+    return not _SUPERLATIVE.search(re.sub(r"(?:اقصر من|shorter than) \d+", " ", t))
+
+
 def shortest_asked(text):
     """-> "shortest" («وش أقصر كتاب له؟»), "shorter" («أقصر» after some books), or None."""
     t = " ".join(normalize(text).split())
+    if shorter_than_number54(text):
+        # QADFIX54 (QAD 2026-11-29 case 38.2): «أقصر من ١٥٠ صفحة؟» is a page limit (page_limit), not «the shortest of the shop» — the
+        # love story asked stays (as «أطول من ٥٠٠ صفحة» in longest_asked)
+        return None
     if not _SHORTEST.search(t):
         if _SHORTEST32.search(" ".join(num_canon(re.sub(r"[؟?!.،,]", " ", t)).split())) and not re.search(
                 r"(?:^| )(?:اقل|اصغر|انحف) من \d|(?:fewer|less|smaller) than \d", num_canon(t)):
@@ -591,6 +902,10 @@ _EXIST_Q = re.compile(r"(?:^| )(?:ما|مافيه|ماعندكم|ماعندك)(?
                       r"(?=(?: \S+){1,6}$)(?! (?:ابي|ابغي|ابغا|اريد|احب|ودي|نبي|يكون|تكون|ابيه|ابيها))")
 
 
+_WISH_CUT53 = re.compile(r"[،,.؛;!؟?]|(?:^| )(?:[وف]?(?:ابي|ابيه|ابيها|ابغى|ابغي|ابغا|ابغاه|ابغاها|اريد|ودي|بودي|نبي|نبغى|يبي|تبي|تبغى|ابحث|ادور)"
+                         r"|بس|لكن|ولكن|بل|انما|انما|want|wants|but|i want|looking for)(?= |$)")
+
+
 def excluded_genres(user_messages):
     """The catalog genres the visitor said he does not want, kept until he asks for one of them."""
     out = []
@@ -598,7 +913,9 @@ def excluded_genres(user_messages):
         # «ما فيه رواية بعشرة ريال؟»، «ما عندكم روايات؟» ask whether we have one; nothing is refused
         text = _EXIST_Q.sub(" ", " ".join(normalize(text).split()))
         # «لا، ابي قصص مصورة عربية» answers the question before it: that «لا» refuses nothing that follows
-        text = re.sub(r"^(?:لا|لاء|no|nope)(?: |$)", "", text)
+        # (QADFIX53: «لا فلسفة ولا علم نفس» is «neither … nor»: that «لا» refuses)
+        if not re.search(r"^(?:لا) \S+(?: \S+)? ولا ", text):
+            text = re.sub(r"^(?:لا|لاء|no|nope)(?: |$)", "", text)
         # QADFIX11 (QAD 2026-10-21, case 34.1): «إلا الروايات المترجمة» refuses translated ones only, not the kind
         text = re.sub(r"(?:^| )(?:الا|غير|ماعدا|عدا|بدون|بلا|مو|مب|ما ابي|ماابي|ما ابغى)\s+(?:ال)?(?:روايات|روايه|قصص|كتب)\s+(?:ال)?(?:مترجمه|مترجم|مترجمات)(?= |$)",
                       " ", " " + text + " ").strip()
@@ -616,6 +933,9 @@ def excluded_genres(user_messages):
                     neg.append(g)
         if neg:
             for seg in re.split(r"(?:^| )ولا ", t)[1:]:
+                # QADFIX53 (QAD 2026-11-28 case 38.1, grave): «مو فلسفة ولا كتب ثقيلة، ابي علم نفس مبسط» refused psychology too — the
+                # «ولا» refusal ends where the wish starts («ابي / أبغى / بس / لكن / ودي / want / but», a comma or a full stop)
+                seg = _WISH_CUT53.split(seg, 1)[0]
                 seg_p, _ = keyword_prefs._parse_one(seg)
                 for g in seg_p["genres"]:
                     if g not in neg:
@@ -634,7 +954,8 @@ _F = {normalize(w) for w in "بنتي ابنتي لبنتي لابنتي بنت�
 _M = {normalize(w) for w in "ولدي ابني لولدي لابني طفلي لطفلي طفل لطفل حفيدي لحفيدي أخوها لأخوها أخوه لأخوه أخوي لأخوي "
       "له عمره الولد للولد للصغير للكبير son boy brother him his".split()}
 # «للصغيرة» / «وللكبير» after «ولدي ٩ وبنتي ٤»: the girl / the boy named before (QAD 2026-10-12, case 21.3)
-_AGE = re.compile(r"(?:عمره|عمرها|عمري|عمر|سنه|سنوات|سنين|age|aged)\s*(\d{1,2})|(\d{1,2})\s*(?:سنه|سنوات|سنين|years?|yrs?|yo)(?:\s|$)")
+# (QADFIX50: «سنة ٢٠٢٣» is a year, never «سنه 20»: no digit right after the age's, none right before)
+_AGE = re.compile(r"(?:عمره|عمرها|عمري|عمر|سنه|سنوات|سنين|age|aged)\s*(\d{1,2})(?!\d)|(?<!\d)(\d{1,2})\s*(?:سنه|سنوات|سنين|years?|yrs?|yo)(?:\s|$)")
 _GRADE_N = {normalize(k): v for k, v in {"أول": 1, "اولى": 1, "أولى": 1, "ثاني": 2, "ثانية": 2, "ثالث": 3, "ثالثة": 3,
                                           "رابع": 4, "رابعة": 4, "خامس": 5, "خامسة": 5, "سادس": 6, "سادسة": 6}.items()}
 _GRADE = re.compile(r"(?:ب|في |لل|ال)?(اول|اولي|ثاني|ثانيه|ثالث|ثالثه|رابع|رابعه|خامس|خامسه|سادس|سادسه) "
@@ -673,7 +994,11 @@ _STAGE_MID = {"متوسط": 13, "متوسطه": 13, "ثانوي": 16, "ثانو�
 _KID_AGE = re.compile(r"(?:^| )[وف]?ل?(?:بنتي|ابنتي|ولدي|ابني|طفلي|طفلتي|حفيدي|حفيدتي|اخوي|اختي|بنت اختي|بنت اخوي|ولد اختي"
                       # QADFIX31 (replay of QAD 2026-11-08 case 44, fresh "my daughter is 9 and loves animals" → "something with pictures
                       # maybe" gave toddlers' word books): "my daughter is 9" is her age too
-                      r"|ولد اخوي|my daughter|my son|my kid|my child)(?: (?:is|who is|turned|turns|just turned))?\s*[،,:]?\s*(\d{1,2})(?!\d)"
+                      r"|ولد اخوي|my daughter|my son|my kid|my child)(?: (?:is|who is|turned|turns|just turned))?"
+                      # QADFIX51 (QAD 2026-11-26 cases 2.2–2.3, medium): «ولدي صار ١٥» → «كم عمر ولدك؟»: «صار / صارت / بلغ / كمّل / تمّ / دخل» before
+                      # the number is the age reached («صار له ١٥ سنة» is a span, cut out before by strip_durations50)
+                      r"(?: (?:الحين |توه |تو |خلاص )?(?:صار|صارت|صاير|صايره|بلغ|بلغت|كمل|كملت|تم|تمت|دخل|دخلت|يصير|تصير|راح يصير|بيصير|بتصير)(?: ال)?)?"
+                      r"\s*[،,:]?\s*(\d{1,2})(?!\d)"
                       r"(?! ?(?:كتاب|كتب|صفحه|ريال|روايه|روايات|قصه|قصص|جزء|book|books|pages?))")
 
 
@@ -693,7 +1018,8 @@ _NUM_WORDS = {
 _NUM_ALT = "|".join(sorted((re.escape(k) for k in _NUM_WORDS), key=len, reverse=True))
 _NUM_AFTER = re.compile(r"((?:^| )(?:عمره|عمرها|عمري|عمر|عمرهم|عمرهما|age|aged)\s+)(" + _NUM_ALT + r")(?= |$)")
 _NUM_BEFORE = re.compile(r"((?:^| )[وب]?)(" + _NUM_ALT + r")(?= (?:سنه|سنين|سنوات|اعوام|عام|years?)(?: |$))")
-_KID_NUM = re.compile(r"((?:^| )[وف]?ل?(?:بنتي|ابنتي|ولدي|ابني|طفلي|طفلتي|حفيدي|حفيدتي|my daughter|my son)(?: is| who is)?\s+)(" + _NUM_ALT   # QADFIX31: "is nine"
+_KID_NUM = re.compile(r"((?:^| )[وف]?ل?(?:بنتي|ابنتي|ولدي|ابني|طفلي|طفلتي|حفيدي|حفيدتي|my daughter|my son)"
+                      r"(?: is| who is| صار| صارت| صاير| صايره| بلغ| بلغت| كمل| كملت)?\s+)(" + _NUM_ALT   # QADFIX31: "is nine"; QADFIX51: «صار»
                       + r")(?= |$)")
 
 
@@ -714,23 +1040,82 @@ def self_age_en(text):
     return int(v) if v.isdigit() else _NUM_WORDS.get(v)
 
 
+# QADFIX49 (QAD 2026-11-24 cases 5.1–5.2 and 48.1–48.3, medium; a family seen again and again): «عيالي التوأم في تاسع سنة من عمرهم» → the
+# next message «عندك شي ثاني عن الكنوز؟» got «كم عمر ولدك؟»; «خيال علمى لولد عمرو ١٣» → the age lost, then an adult novel. The age said in
+# the conversation is carried (reader_person) only when the words read it: an ordinal year of life («في تاسع سنة من عمره»، «في سنته
+# التاسعة»، «بعمر التاسعة»، "in his ninth year"), «عمرو / عمرة» before a number (a typing of «عمره»), «عمرهم / عمرهن / عمرك», and
+# "my twins are 9" / "the kids are nine"
+_ORD49 = {"اول": 1, "اولي": 1, "ثاني": 2, "ثانيه": 2, "ثالث": 3, "ثالثه": 3, "رابع": 4, "رابعه": 4, "خامس": 5, "خامسه": 5, "سادس": 6,
+          "سادسه": 6, "سابع": 7, "سابعه": 7, "ثامن": 8, "ثامنه": 8, "تاسع": 9, "تاسعه": 9, "عاشر": 10, "عاشره": 10,
+          "حادي عشر": 11, "حاديه عشر": 11, "ثاني عشر": 12, "ثانيه عشر": 12, "ثالث عشر": 13, "ثالثه عشر": 13, "رابع عشر": 14,
+          "رابعه عشر": 14, "خامس عشر": 15, "خامسه عشر": 15, "سادس عشر": 16, "سادسه عشر": 16, "سابع عشر": 17, "سابعه عشر": 17,
+          **{k + "ه": v for k, v in (("حادي عشر", 11), ("حاديه عشر", 11), ("ثاني عشر", 12), ("ثانيه عشر", 12), ("ثالث عشر", 13),
+                                       ("ثالثه عشر", 13), ("رابع عشر", 14), ("رابعه عشر", 14), ("خامس عشر", 15), ("خامسه عشر", 15),
+                                       ("سادس عشر", 16), ("سادسه عشر", 16), ("سابع عشر", 17), ("سابعه عشر", 17))},
+          "first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5, "sixth": 6, "seventh": 7, "eighth": 8, "ninth": 9, "tenth": 10,
+          "eleventh": 11, "twelfth": 12, "thirteenth": 13, "fourteenth": 14, "fifteenth": 15, "sixteenth": 16, "seventeenth": 17}
+_ORD_ALT49 = "|".join(sorted((re.escape(k) for k in _ORD49), key=len, reverse=True))
+_OWN49 = r"(?:عمره|عمرها|عمرهم|عمرهما|عمرهن|عمري|عمرك|عمرنا)"
+_ORD_AGE49 = re.compile(
+    r"(?:^| )(?:في |ب|وفي |وب)?(?:ال)?(" + _ORD_ALT49 + r") (?:ال)?(?:سنه|عام) من (?:ال)?" + _OWN49 + r"(?= |$)"
+    r"|(?:^| )(?:في |ب|وفي |وب)?(?:ال)?(?:سنه|عام) (?:ال)?(" + _ORD_ALT49 + r") من (?:ال)?" + _OWN49 + r"(?= |$)"
+    r"|(?:^| )(?:في |ب|وفي |وب)?(?:سنته|سنتها|سنتهم|سنتهما|عامه|عامها|عامهم|بسن|بعمر|سن) (?:ال)?(" + _ORD_ALT49 + r")(?= |$)"
+    r"|(?:^| )in (?:his|her|their|the) (" + _ORD_ALT49 + r") year(?= |$)")
+_TYPO_AGE49 = re.compile(r"(?:^| )(?:عمرو|عمرة|عمرهم|عمرهن|عمرهما|عمرك)\s*(\d{1,2})(?!\d)")
+_EN_KIDS49 = re.compile(r"(?:^| )(?:twins|kids|boys|girls|children|son|daughter|nephew|niece|grandson|granddaughter)\s+(?:is|are|who is|who are|turned|"
+                        r"turning|turns|just turned)\s+(\d{1,2}|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|"
+                        r"sixteen|seventeen)(?= |$)(?! (?:minutes?|pages?|books?))")
+
+
 def _num_words(t):
     """Digits for an age written in words; «سنتين» alone is two years."""
     # QADFIX34 #1: "i m 15" is "age 15"
     t = _SELF_AGE_EN.sub(lambda m: " age " + m.group(1), t)
+    # QADFIX49: an ordinal year of life, «عمرو ١٣»، "the twins are 9"
+    t = _ORD_AGE49.sub(lambda m: " عمر " + str(_ORD49[next(g for g in m.groups() if g)]) + " ", t)
+    t = _TYPO_AGE49.sub(lambda m: " عمر " + m.group(1), t)
+    t = _EN_KIDS49.sub(lambda m: " age " + (m.group(1) if m.group(1).isdigit() else str(_NUM_WORDS[m.group(1)])), t)
     t = re.sub(r"(?:^| )(?:عمره|عمرها|عمري)?\s*سنتين(?= |$)", lambda m: m.group(0).replace("سنتين", "2 سنين"), t)
     for rx in (_NUM_AFTER, _NUM_BEFORE, _KID_NUM):
         t = rx.sub(lambda m: m.group(1) + str(_NUM_WORDS[m.group(2)]), t)
     return t
 
 
+# QADFIX50 (QAD 2026-11-25 cases 35.1–35.3, grave): «روايات سعودية جديدة طلعت آخر ثلاث سنين» was read as a child of 3 (picture books, kept
+# after «لا مو لطفل» and «٢٠٢٤ او ٢٠٢٥»): a span of time is never an age — «آخر / خلال / قبل / منذ / من آخر / صار له + N سنين / سنوات»،
+# «السنتين الأخيرة»، «الخمس سنين الماضية»، «من سنتين»، «كتاب عمره عشر سنين»، "the last 3 years", "2 years ago"; and «سنة ٢٠٢٣» is a year,
+# never «سنه 20». The span is cut out of the text before an age is looked for («ولدي عمره ٣ سنين»، «بنتي ٥ سنوات» stay ages).
+_N50 = r"(?:\d{1,2}|" + _NUM_ALT + r")"
+_YRS50 = r"(?:سنه|سنين|سنوات|سنوه|اعوام|عام|years?|yrs?)"
+_DURATION50 = re.compile(
+    r"(?:^| )(?:(?:في|ب|من|خلال|طوال|طول)\s+)?(?:ال)?(?:اخر|قبل|منذ|خلال|طوال|مضي|صار (?:له|لها|لي|لنا|لهم))\s+"
+    r"(?:حوالي\s+|تقريبا\s+|اكثر من\s+|اقل من\s+)?(?:(?:ال)?" + _N50 + r"\s+)?(?:ال)?(?:" + _YRS50 + r"|سنتين|عامين)(?= |$)"
+    r"(?:\s+(?:ال)?(?:اخيره|الاخيره|ماضيه|الماضيه|فاتت|مضت|اللي فاتت|اللي مضت|الفايته|الفائته|السابقه))?"
+    r"|(?:^| )(?:ال)?(?:" + _N50 + r"\s+)?(?:ال)?(?:سنتين|عامين|سنوات|سنين|اعوام)\s+(?:ال)?(?:اخيره|ماضيه|فاتت|مضت|الفايته|الفائته|السابقه|اللي فاتت|اللي مضت)(?= |$)"
+    r"|(?:^| )(?:ال)?(?:سنوات|سنين|اعوام) (?:ال)?" + _N50 + r" (?:ال)?(?:اخيره|ماضيه)(?= |$)"
+    r"|(?:^| )(?:ال)?(?:كتاب|روايه|طبعه|نسخه|سلسله)(?: هذا| هذي| هذه)? (?:عمره|عمرها) " + _N50 + r" " + _YRS50 + r"(?= |$)"
+    r"|(?:^| )(?:in |within |over |during |for |from )?(?:the )?(?:last|past|previous|recent) (?:" + _N50 + r" |few |couple of |two )?" + _YRS50 + r"(?= |$)"
+    r"|(?:^| )" + _N50 + r" " + _YRS50 + r" ago(?= |$)")
+# «من سنتين / من ٣ سنين» is a span only when no child is named in the message («كتب للأطفال من ٣ سنين» is an age)
+_FROM_SPAN50 = re.compile(r"(?:^| )(?:من|من حوالي) (?:" + _N50 + r"\s+)?(?:" + _YRS50 + r"|سنتين|عامين)(?= |$)")
+_CHILDISH50 = re.compile(r"(?:^| )[وفل]?(?:ل|لل|ال)?(?:طفل|طفله|اطفال|صغار|عيال|ولدي|بنتي|ابني|ابنتي|ولد|بنت|عمر|سن|اعمار|حفيد|حفيدتي|kids?|child|children)(?: |$)")
+
+
+def strip_durations50(t):
+    """QADFIX50: the normalized text with every span of time («آخر ثلاث سنين»، "last 3 years") cut out, so no age is read from it."""
+    t = _DURATION50.sub(" ", " " + t + " ")
+    if not _CHILDISH50.search(t):
+        t = _FROM_SPAN50.sub(" ", t)
+    return " ".join(t.split())
+
+
 def kid_ages(text):
-    t = _num_words(" ".join(normalize(text).split()))
+    t = _num_words(strip_durations50(" ".join(normalize(text).split())))
     return [int(m.group(1)) for m in _KID_AGE.finditer(t)]
 
 
 def ages_in(text):
-    t = _num_words(" ".join(normalize(text).split()))
+    t = _num_words(strip_durations50(" ".join(normalize(text).split())))
     found = {(m.start(1) if m.group(1) else m.start(2)): int(m.group(1) or m.group(2)) for m in _AGE.finditer(t)}
     for m in _KID_AGE.finditer(t):
         found.setdefault(m.start(1), int(m.group(1)))
@@ -814,6 +1199,10 @@ def set_model_parent(flag, not_parent=False):
     _model_reader.not_parent = bool(not_parent) and not bool(flag)
 
 
+_ABOUT_KIDS51 = re.compile(r" (?:عن|حول) (?:ال)?(?:مراهقين|مراهقه|مراهق|مراهقات|المراهقه|بلوغ|سن المراهقه|اطفال|ابناء|اولاد|عيال|صغار)(?= )"
+                           r"| about (?:teens|teenagers|adolescents|adolescence|kids|children)(?= )")
+
+
 def parent_reader(user_messages):
     """The grown-up is the reader: said in the latest message, or said just before and the latest only
     answers about the child («عمره ١٥») without asking for something for him (QAD 2026-10-14, case 8)."""
@@ -829,6 +1218,11 @@ def parent_reader(user_messages):
     earlier = any(parent_said(t) for t in user_messages[-3:-1])
     if not earlier or self_said(user_messages[-1]):
         return False
+    if (_ABOUT_KIDS51.search(" " + last + " ") and not re.search(r"(?:^| )(?:له|لها|لهم|يقراه|تقراه|يقراها|تقراها|يقرا|تقرا|نفسه|نفسها"
+                                                               r"|بنفسه|بنفسها|يقرأه|تقرأه)(?: |$)", last)):
+        # QADFIX51 (QAD 2026-11-26 case 2.2): «ابي كتاب عن تربية الأطفال…» → «طيب ابي شي عن المراهقين بالذات، ولدي صار ١٥»: the parent
+        # narrows his own subject to teenagers; the son's age says what the book is about, not who reads it
+        return True
     # «عمره ١٥»، «١٥ سنة»: an answer about the child; «ابي له رواية» is a new wish for the child
     return len(last.split()) <= 6 and bool(_KIDDING.search(last)) and not re.search(r"(?:^| )(?:له|لها|لهم)(?: |$)", last)
 
@@ -875,12 +1269,18 @@ def overview_asked(text):
     return len(rest) <= 4 and len(kind) <= 2 and bool(p["genres"]) and not p.get("authors")
 
 
-def reader_person(user_messages):
-    """Whose book is being looked for now -> (gender "f" / "m" / None, that person's age or None).
-    «بنتي عمرها ١١» … «ولأخوها عمره ١٦» … «نرجع لبنتي»: the daughter again, with HER age (the round of
-    2026-10-11 showed «طفلة عمرها ١٦»: the brother's age on the sister)."""
+def _reader_state(user_messages):
+    """-> (the current reader: "f" / "m" / "_self" (QADFIX50) / None, {reader: age})."""
     ages, current = {}, None
     for text in user_messages:
+        # QADFIX50 (case 35.2): «لا مو لطفل، أنا ابي لي …»، "it's for me"، «عمري ٣٥»: the visitor himself from here, with no child's age
+        # carried (a child named again later — «نرجع لبنتي» — has hers back)
+        _own50 = not_a_child50(text)
+        if _own50 is not False:
+            current = "_self"
+            if _own50:
+                ages["_self"] = _own50
+            continue
         words = normalize(text).split()
         marks = []
         for w in words:
@@ -889,6 +1289,9 @@ def reader_person(user_messages):
             if g and (not marks or marks[-1] != g):
                 marks.append(g)
         said = ages_in(text)
+        if marks and re.search(r"(?:^| )عمري ", " " + normalize(text)):
+            # QADFIX50: «عمري ٣٥ وابي كتاب لولدي» — the visitor's own age is not the child's
+            said = ages_in(re.sub(r"(?:^| )(?:انا )?عمري\s+\S+", " ", " ".join(normalize(text).split())))
         if marks:
             current = marks[-1]
             if len(said) >= len(marks):
@@ -898,6 +1301,21 @@ def reader_person(user_messages):
                 ages[marks[-1]] = said[-1]
         elif said:
             ages[current] = said[-1]
+    return current, ages
+
+
+def visitor_reader50(user_messages):
+    """QADFIX50: the latest of the conversation's readers is the visitor himself («لا مو لطفل، أنا ابي لي» with no child named since)."""
+    return _reader_state(user_messages)[0] == "_self"
+
+
+def reader_person(user_messages):
+    """Whose book is being looked for now -> (gender "f" / "m" / None, that person's age or None).
+    «بنتي عمرها ١١» … «ولأخوها عمره ١٦» … «نرجع لبنتي»: the daughter again, with HER age (the round of
+    2026-10-11 showed «طفلة عمرها ١٦»: the brother's age on the sister)."""
+    current, ages = _reader_state(user_messages)
+    if current == "_self":
+        return None, ages.get("_self")
     if current in ages:
         return current, ages[current]
     if len(ages) == 1:
@@ -913,6 +1331,34 @@ _SELF_START = re.compile(r"^(?:طيب |زين |اوكي |ok |okay )?و?انا (?
 _MINOR_SELF = re.compile(r"(?:^| )انا (?:في |ب|بال)?(?:اول|اولي|ثاني|ثالث|رابع|خامس|سادس)? ?(?:ال)?(?:ابتدائي|متوسط|ثانوي)")
 
 
+# QADFIX55 (guard B; QAD 2026-11-30 case 36.2, grave, the reader switch's fourth return: 10-16 12.2, 10-29 17.2, 11-03 18.2, today):
+# «تمام، وأنا أبي لي رواية تاريخية عن الأندلس» after «ولدي ٩» kept the boy of 9 («القارئ طفل», no Andalusian novel) — `_SELF_START`
+# knew the self only at the very start of the message after one of four fillers («طيب / زين / اوكي / ok»), so «تمام، / حلو، / شكرًا،
+# / أما أنا فأبي» before it, and English «and for me, …», fell through. The switch is now read by what it is — the visitor speaking of
+# himself as the reader («وأنا / أنا / أما أنا» + a wish verb within the first words, «لي أنا / لنفسي / بالنسبة لي», "for me / for
+# myself / as for me / me too") — wherever it stands, unless the same message names the child or keeps him the reader («له / لها»,
+# «لولدي», «يقرا معي / سوا», "for him / with my son").
+_SWITCH_SELF55 = re.compile(
+    r"(?:^| )(?:و|ف)?انا (?:(?!ما |مو |مش |مب |لا |ما ابي|ابدا )\S+ )?(?:و|ف)?(?:ابي|ابغي|ابغا|ابا|اريد|ودي|بغيت|احتاج|حاب|حابه)(?: |$)"
+    r"|(?:^| )(?:لي انا|لنفسي|بالنسبه لي|اما انا|وانا بعد|وانا كمان|وانا برضو|وانا ايضا|ولي انا)(?: |$)"
+    r"|(?:^| )(?:for me|for myself|as for me|me too|and me|for my own reading|i want one for me|i d like one for me)(?: |$)")
+_KEEP_CHILD55 = re.compile(
+    r"(?:^| )(?:معي|معاي|معانا|معنا|سوا|سوى|سويا|نقراها|نقراه|نقرا|يقرا|تقرا|يقراها|تقراها|يقراه|تقراه|اقراها له|اقراه له|اقراها لها"
+    r"|together|with me|with him|with her|to him|to her|read to|for him|for her|for them|my son|my daughter|my kid|my child)(?: |$)")
+
+
+def reader_switch55(text):
+    """QADFIX55 (guard B): the visitor makes himself the reader in this message -> True («تمام، وأنا أبي لي رواية تاريخية»، «حلو، وأنا
+    أبغى رواية»، «أما أنا فأبي…»، "and for me, a thriller"). False when the message names a child or keeps him reading («وأنا أبيه يقرا
+    معي»، «ابي لي قصة لولدي»، «وأنا أبي له رواية»، «رشّح لي شي له»)."""
+    t = " ".join(normalize(re.sub(r"[؟?!.،,:;()«»\"]", " ", text or "")).split())
+    if not t:
+        return False
+    if _KEEP_CHILD55.search(t) or any({w, w[1:] if w[:1] in "وف" and len(w) > 3 else w} & (_F | _M) for w in t.split()):
+        return False
+    return bool(_SWITCH_SELF55.search(t))
+
+
 def self_said(text):
     """«وأنا ابي رواية رومانسية لي»، «ابي شي لنفسي»: the book is for the visitor himself.
     «رشّحي لي»، «أبغى لي قصة لولدي» are not: there «لي» only means «tell me»."""
@@ -921,10 +1367,49 @@ def self_said(text):
         return False
     t = " ".join(words)
     if re.search(r"(?:^| )(?:لنفسي|لي انا|for myself)(?: |$)", t) or _SELF_START.search(t):
+        # QADFIX55: «وأنا أبيه يقرا معي»، «وأنا أبي له قصة ثانية» — the child still reads
+        _t55 = " ".join(normalize(re.sub(r"[؟?!.،,:;()«»\"]", " ", text or "")).split())
+        return not (_KEEP_CHILD55.search(_t55) or any({w, w[1:] if w[:1] in "وف" and len(w) > 3 else w} & (_F | _M) for w in _t55.split()))
+    if reader_switch55(text):
         return True
     if kin_self_said35(text):   # QADFIX35 #2 (case 12.2): «طيب وأنا جده، ابي رواية لي عن الريف والفلاحين»
         return True
     return words[-1] == "لي" and len(words) >= 3 and words[-2] not in _TELL
+
+
+# QADFIX50 (case 35.2): the message says the book is not for a child but for the visitor himself
+_NOT_CHILD50 = re.compile(
+    r"(?:^| )(?:لا )?(?:مو|مب|مش|موب|مهو|مهوب|ماهو|ماهي|ليس|ليست|وليس|مو هو|مو هي) (?:ل|لل)?(?:طفل|طفله|اطفال|الاطفال|طفلي|طفلتي|صغار|الصغار"
+    r"|صغير|الصغير|ولدي|بنتي|ابني|ابنتي|ولد|بنت|عيال|العيال|عيالي|اولادي|اطفالي|بناتي|ولدنا|بنتنا)(?: |$)"
+    r"|(?:^| )not (?:for )?(?:a |my |the |our )?(?:kid|kids|child|children|son|daughter|toddler|little one)(?: |$)"
+    r"|(?:^| )(?:it s|its|it is|this is|that s|that is|the book is|book is|it s actually|its actually) (?:actually )?for me(?: |$)"
+    r"|(?:^| )for myself(?: |$)|(?:^| )for me not(?: |$)|(?:^| )(?:i m|i am|im) (?:an |the )?adult(?: |$)")
+_NOT_HIM50 = re.compile(r"(?:^| )(?:لا )?(?:مو|مب|مش|ماهو|ليس|وليس) (?:له|لها|لهم)(?: |$)")
+
+
+def not_a_child50(text):
+    """QADFIX50: False when the message keeps the reader as he was; else the visitor is the reader from here: his age when said
+    (18 or more: «عمري ٣٥»، "I'm 35"), or None («لا مو لطفل، أنا ابي لي»، "it's for me", «مو له، ابي لي انا»)."""
+    t = " ".join(normalize(re.sub(r"[؟?!.،,:;()«»\"]", " ", text or "")).split())
+    # a child named for the book outside the refused one («ابي لولدي مو لبنتي»، «عمري ٣٥ وابي لولدي») keeps the child
+    rest = _NOT_HIM50.sub(" ", _NOT_CHILD50.sub(" ", " " + t + " "))
+    if any({w, w[1:] if w[:1] in "وف" and len(w) > 3 else w} & (_F | _M) for w in rest.split()) \
+            or re.search(r"(?:^| )(?:my|our) (?:son|daughter|kid|kids|child|children|nephew|niece)(?: |$)", rest):
+        return False
+    m = re.search(r"(?:^| )عمري (\d{1,2})(?!\d)", t)
+    own = int(m.group(1)) if m else self_age_en(text)
+    if own is not None and own >= 18:
+        return own
+    if own is not None:
+        return False
+    if _NOT_CHILD50.search(t):
+        return None
+    if _NOT_HIM50.search(t) and re.search(r"(?:^| )(?:لي|لنفسي|انا|for me)(?: |$)", t):
+        return None
+    # «وأنا ابي رواية لي»، «ابي شي لنفسي» with no child named in the message
+    if self_said(text):
+        return None
+    return False
 
 
 def minor_self(user_messages):
@@ -1012,7 +1497,10 @@ def title_skeleton(text):
 # ---------------------------------------------------------------------------
 # (?<!\S): a whole word, so «على الأقل ١٠٠» is not read as «أقل ١٠٠» (AUDFIX, audit 2026-10-16 P3)
 _PAGES_UNDER = re.compile(r"(?<!\S)(?:اقل من|اقل|تحت|ما يتعدي|ما تتعدي|ما يتجاوز|ما تتجاوز|لا يتعدي|لا تتعدي|لا يتجاوز|لا تتجاوز"
-                          r"|ما يزيد عن|ما تزيد عن|لا يزيد عن|لا تزيد عن|حدود|بحدود|less than|under|fewer than|below|max|maximum)"
+                          r"|ما يزيد عن|ما تزيد عن|لا يزيد عن|لا تزيد عن|less than|under|fewer than|below|max|maximum"
+                          # QADFIX51 (QAD 2026-11-26 case 43.2, minor): «بحدود ٦٠٠ صفحة» is about 600 (see page_limit), not at most 600 —
+                          # only «ما يتعدى / ما يتجاوز حدود N» is a ceiling
+                          r"|(?:ما|لا) (?:يتعدي|تتعدي|يتجاوز|تتجاوز|يطلع عن|تطلع عن) (?:ال)?حدود)"
                           r"\s+(\d{2,4})\s*(?:صفحه|صفحات|صفحة|ص|pages?)(?:\s|$)")
 _PAGES_OVER = re.compile(r"(?:اكثر من|فوق|اكبر من|اطول من|more than|over|longer than|at least|عل[يى] الاقل)\s+(\d{2,4})\s*(?:صفحه|صفحات|صفحة|ص|pages?)(?:\s|$)")
 _PAGES_BARE = re.compile(r"(?:^| )(\d{2,4})\s*(?:صفحه|صفحات|صفحة|pages)(?:\s|$)")
@@ -1035,66 +1523,249 @@ _PAGES_HI30 = re.compile(r"(?:" + _HI30 + r")\s*(\d{2,4})" + _UNIT30)
 _PAGES_WORD30 = re.compile(r"صفح|(?:^| )ص(?: |$)|pages?(?: |$)")
 _PAGES_FROM30 = re.compile(r"(?:^| )(?:من|بين|between|from)\s+(\d{2,4})\s*(?:صفحه |صفحات |pages )?(?:الي|لين|لغايه|لحد|حتي|ل|و|to|and|till|until)\s*"
                            r"(\d{2,4})" + _UNIT30)
+# QADFIX54 (QAD 2026-11-29 cases 47.1, 3.2, 38.2, 40.2, 12.1 — the page family, read from the root): the limit in the other words a
+# visitor says it. «ألف صفحة وأكثر / فما فوق / أو أكثر» is the fewest pages; «٢٠٠ صفحة أو أقل / وتحت / بالكثير» the most; «ما ابي أكثر
+# من ٢٠٠ صفحة» (a refused «more than») the most, never the fewest («أكثر من ٢٠٠» alone was read 201 at least in 3.2); «أقصر من ١٥٠
+# صفحة» the most; «over 300 is fine / عادي لو أكثر من ٣٠٠ / even if they're over 300» lifts the ceiling and sets no floor (40.2);
+# «عدد صفحاتها تقريبا ٤٠٠» is about 400 (12.1). A new limit replaces the old one of its kind and drops the other one it contradicts.
+_PG_UNIT54 = r"(?:صفحه|صفحات|صفحة|ص|pages?)"
+_PG_NUM54 = r"(\d{2,4})\s*(?:" + _PG_UNIT54 + r"\s*)?"
+_PAGES_UPWARD54 = re.compile(r"(?<!\S)" + _PG_NUM54 + r"(?:واكثر|او اكثر|فاكثر|وفوق|او فوق|فما فوق|وما فوق|فما فوقها|وطالع|وانت طالع|and more|or more"
+                             r"|and up|and above|or above|plus|at least|علي الاقل|كحد ادني|كبدايه)(?: |$)")
+_PAGES_DOWNWARD54 = re.compile(r"(?<!\S)" + _PG_NUM54 + r"(?:واقل|او اقل|فاقل|وتحت|او تحت|فما دون|وما دون|او انقص|بالكثير|بالكثيره|كحد اقصي|اقصي شي"
+                               r"|or less|or fewer|or under|at most|max|maximum|tops)(?: |$)")
+_NEG_WANT54 = (r"(?<!\S)(?:ما|لا|مو|مب|مش|ماني|ما راح|don t|do not|dont|not|nothing|no)\s+(?:(?:ابي|ابيها|ابيه|ابغي|ابغاها|ابغاه|ابغا|اريد|اريدها|ودي|بدي|تكون|يكون"
+               r"|تصير|يصير|تطلع|يطلع|want|need|like|something|anything|one|a book|books?)\s+){0,2}(?:شي |شيء |كتاب |روايه |something |anything |a book )?")
+_PAGES_NOT_OVER54 = re.compile(_NEG_WANT54 + r"(?:اكثر من|فوق|اطول من|اكبر من|اعلي من|يزيد عن|تزيد عن|more than|over|longer than|above)\s+(\d{2,4})"
+                               r"(?:\s*" + _PG_UNIT54 + r")?" + _NOT_UNIT30 + r"(?:\s|$)")
+_PAGES_NOT_UNDER54 = re.compile(_NEG_WANT54 + r"(?:اقل من|تحت|اقصر من|less than|under|fewer than|shorter than)\s+(\d{2,4})"
+                                r"(?:\s*" + _PG_UNIT54 + r")?" + _NOT_UNIT30 + r"(?:\s|$)")
+_PAGES_SHORTER54 = re.compile(r"(?<!\S)(?:اقصر من|shorter than)\s+(\d{2,4})\s*" + _PG_UNIT54 + r"(?:\s|$)")
+_FINE_AR54 = r"(?:عادي|عادي جدا|ما يخالف|مايخالف|ما عليه|ماعليه|مو مشكله|مب مشكله|ما فيه مشكله|مافي مشكله|ما عندي مشكله|مقبول|يمشي)"
+_FINE_EN54 = r"(?:is fine|are fine|is ok|are ok|is okay|are okay|fine|ok|okay|works|is alright|are alright)"
+_FINE_PRE54 = (r"(?:" + _FINE_AR54 + r"\s+(?:لو|ولو|حتي لو|اذا)?|(?:its |it s |that s |thats )?(?:fine|ok|okay|alright) (?:if|even if))\s*"
+               r"(?:(?:كان|كانت|صار|صارت|تكون|يكون|طلع|طلعت|كانوا|it s|they re|its|theyre|it is|they are)\s+)?")
+_OVER54 = r"(?:اكثر من|فوق|اطول من|اكبر من|يزيد عن|تزيد عن|يتعدي|تتعدي|يتجاوز|تتجاوز|over|more than|longer than|above)"
+_UNDER54 = r"(?:اقل من|تحت|اقصر من|less than|under|shorter than|fewer than)"
+_EVEN54 = r"(?:حتي لو|ولو|even if|even though)\s+(?:(?:كان|كانت|صار|صارت|طلع|طلعت|it s|they re|its|theyre|it is|they are)\s+)?"
+_POST_FINE54 = r"\s+(?:" + _FINE_AR54 + r"|" + _FINE_EN54 + r"|ما يهم|مو مهم|ما يفرق)(?:\s|$)"
+_PAGES_FINE_OVER54 = re.compile(
+    r"(?<!\S)" + _FINE_PRE54 + _OVER54 + r"\s+(\d{2,4})(?:\s*" + _PG_UNIT54 + r")?(?:\s|$)"
+    r"|(?<!\S)" + _OVER54 + r"\s+(\d{2,4})(?:\s*" + _PG_UNIT54 + r")?" + _POST_FINE54 +
+    r"|(?<!\S)" + _EVEN54 + _OVER54 + r"\s+(\d{2,4})(?:\s*" + _PG_UNIT54 + r")?(?:\s|$)")
+_PAGES_FINE_UNDER54 = re.compile(
+    r"(?<!\S)" + _FINE_PRE54 + _UNDER54 + r"\s+(\d{2,4})(?:\s*" + _PG_UNIT54 + r")?(?:\s|$)"
+    r"|(?<!\S)" + _UNDER54 + r"\s+(\d{2,4})(?:\s*" + _PG_UNIT54 + r")?" + _POST_FINE54 +
+    r"|(?<!\S)" + _EVEN54 + _UNDER54 + r"\s+(\d{2,4})(?:\s*" + _PG_UNIT54 + r")?(?:\s|$)")
+# «عادي لو طويلة»، "long is fine", «حتى لو طويلة»: the ceiling lifted, no number
+_LONG_FINE54 = re.compile(r"(?<!\S)" + _FINE_PRE54 + r"(?:طويله|طويل|طوال|اطول|ضخم|ضخمه|long|longer|big)(?:\s|$)"
+                          r"|(?<!\S)(?:long|longer|longer ones?|طويله|الطويله|طويل)\s*" + _POST_FINE54 +
+                          r"|(?<!\S)" + _EVEN54 + r"(?:طويله|طويل|long|longer)(?:\s|$)")
+_PAGES_ABOUT54 = re.compile(r"(?:^| )و?(?:حول|حوالي|تقريبا|بحدود|حدود|في حدود|حوالين|قرابه|يقارب|نحو|around|about|roughly|approximately|approx)\s+(\d{2,4})"
+                            r"(?:\s*" + _PG_UNIT54 + r")?" + _NOT_UNIT30 + r"(?:\s|$)")
+
+
+_BIT_OVER55 = re.compile(r"(?<!\S)" + _FINE_PRE54 + r"(?:تتعدي|يتعدي|تزيد|يزيد|تتجاوز|يتجاوز|تطول|يطول|اطول|اكثر|over|longer|more)\s+"
+                         r"(?:شوي|شويه|شوية|بشوي|بسيط|شي بسيط|حبه|a bit|a little|slightly)(?:\s|$)")
+# QADFIX55: «طيب لين ميتين وخمسين»، «لحد ٣٠٠ صفحة»، "up to 250 pages" — a ceiling (never the end of «من ١٠٠ لين ٢٠٠»)
+_PAGES_UPTO55 = re.compile(r"(?<!\d )(?<!\d صفحه )(?<!\S)(?:لين|لحد|لحدود|الي حد|الي حدود|لغايه|حتي|up to|upto)\s+(\d{2,4})(?:\s*" + _PG_UNIT54 + r")?"
+                           + _NOT_UNIT30 + r"(?:\s|$)")
+
+
+def _pages54(raw, t, lo, hi):
+    """QADFIX54: the limits said in this message in the other wordings (see above). -> (lo, hi, said_lo, said_hi, text left for the
+    older readers, handled)."""
+    said_lo = said_hi = False
+    has_word = bool(_PAGES_WORD30.search(t)) or bool(re.search(r"\d\s*\+\s*(?:pages?|صفح)", raw or ""))
+    for rx, kind in ((_PAGES_FINE_OVER54, "lift_hi"), (_PAGES_FINE_UNDER54, "lift_lo"), (_PAGES_NOT_OVER54, "hi"), (_PAGES_NOT_UNDER54, "lo"),
+                     (_PAGES_SHORTER54, "hi_lt"), (_PAGES_UPWARD54, "lo"), (_PAGES_DOWNWARD54, "hi"), (_PAGES_UPTO55, "hi")):
+        m = rx.search(t)
+        if not m:
+            continue
+        n = int(next(g for g in m.groups() if g))
+        unit = bool(re.search(_PG_UNIT54, m.group(0)))
+        if (not (unit or has_word) and (lo or hi) and not _PRICE_WORD.search(t) and 40 <= n <= 3000
+                and not re.search(r"(?:^| )(?:سنه|سنين|سنوات|عمر|عمره|عمرها|years?|ريال|sar)(?: |$)", t)):
+            # QADFIX55 (QAD 2026-11-30 case 2.2, grave): «عادي لو تتعدى شوي، بس مو أكثر من ميتين وخمسين» after «ما تتعدى مية وثمانين صفحة»
+            # — with a page limit in force, a new bound with no «صفحة» is the same limit (the 180 ceiling stayed and «the longest is 166»)
+            unit = True
+        if not (unit or has_word or kind.startswith("lift")):
+            continue
+        if kind.startswith("lift") and not (unit or has_word or hi or lo):
+            continue   # «عادي لو أكثر من ٣٠» with no page limit in force and no page word: nothing to lift
+        if kind == "lift_hi":
+            hi, said_hi = None, True
+        elif kind == "lift_lo":
+            lo, said_lo = None, True
+        elif kind in ("hi", "hi_lt"):
+            hi, said_hi = n - (1 if kind == "hi_lt" else 0), True
+        else:
+            lo, said_lo = n, True
+        t = t[:m.start()] + " " + t[m.end():]
+    if not (said_lo or said_hi) and _LONG_FINE54.search(t) and hi:
+        hi, said_hi = None, True
+    if not said_hi and hi and _BIT_OVER55.search(t):
+        # QADFIX55: «عادي لو تتعدى شوي» with no new number — a little above the ceiling in force (a quarter more)
+        hi, said_hi = int(hi * 1.25), True
+    if re.search(r"\d\s*\+\s*(?:pages?|صفح)", raw or "") and not said_lo:
+        m = re.search(r"(\d{2,4})\s*\+\s*(?:pages?|صفح)", raw)
+        if m:
+            lo, said_lo = int(m.group(1)), True
+            t = re.sub(r"(?<!\S)" + m.group(1) + r"\s*" + _PG_UNIT54, " ", t, count=1)
+    if not (said_lo or said_hi) and has_word and not re.search(
+            r"(?:يتعدي|تتعدي|يتجاوز|تتجاوز|يطلع عن|تطلع عن|يزيد عن|تزيد عن|يزيد علي|تزيد علي) (?:ال)?حدود", t):   # (QADFIX51: «ما يتعدى حدود ٣٠٠» is a ceiling)
+        m = _PAGES_ABOUT54.search(t)
+        if m and 50 <= int(m.group(1)) <= 3000 and not _PRICE_WORD.search(t):
+            n = int(m.group(1))
+            lo, hi, said_lo, said_hi = int(n * 0.8), int(n * 1.2), True, True
+            t = t[:m.start()] + " " + t[m.end():]
+    return lo, hi, said_lo, said_hi, t
 
 
 def page_limit(user_messages):
     """-> (most pages, fewest pages) the visitor asked for as a number, each None when not said. The limit
-    stays through the conversation until another is named or it is lifted («مو مهم عدد الصفحات»)."""
+    stays through the conversation until another is named or it is lifted («مو مهم عدد الصفحات»).
+    QADFIX54: a new limit replaces the old one of its kind, and the old one of the other kind goes when the two contradict
+    («ألف صفحة وأكثر» then «لا، ما ابي أكثر من ٥٠٠» is at most 500)."""
     lo = hi = None
     for text in user_messages:
-        t = " ".join(num_canon(_pages_al(text)).split())
-        if _PAGES_ANY.search(t):
-            lo = hi = None
-        m_bt = _PAGES_BETWEEN.search(t)
-        if m_bt:
-            a, b = sorted(int(x) for x in m_bt.groups() if x)
-            if a < b:
-                lo, hi = a, b
-                continue
-        if _PAGES_WORD30.search(t):
-            # QADFIX30 #2 (QAD 2026-11-07 case 2.1): «ما يقل عن ١٠٠ صفحة ولا يزيد عن ٢٠٠»، «من ١٠٠ لين ٢٠٠ صفحة»
-            m_fr = _PAGES_FROM30.search(t)
-            if m_fr:
-                a, b = sorted(int(x) for x in m_fr.groups())
-                if a < b and not (a >= 1000 and b <= 2100):   # «من 1950 إلى 1960» is years
-                    lo, hi = a, b
-                    continue
-            m_lo30, m_hi30 = _PAGES_LO30.search(t), _PAGES_HI30.search(t)
-            if m_lo30:
-                lo = int(m_lo30.group(1))
-            if m_hi30:
-                hi = int(m_hi30.group(1))
-            for m30 in sorted((m for m in (m_lo30, m_hi30) if m), key=lambda m: -m.start()):
-                t = t[:m30.start()] + " " + t[m30.end():]   # «لا يكون أقل من ١٠٠» is not «أقل من ١٠٠» below
-        m_hi, m_lo = _PAGES_UNDER.search(t), _PAGES_OVER.search(t)
-        if m_hi:
-            hi = int(m_hi.group(1))
-            if re.match(r"(?:اقل|تحت|less|under|fewer|below)", m_hi.group(0)):
-                hi -= 1   # «أقل من ١٠٠ صفحة»: 99 at most
-        if m_lo:
-            lo = int(m_lo.group(1))
-            if re.match(r"(?:اكثر|فوق|اكبر|اطول|more|over|longer)", m_lo.group(0)):
-                lo += 1   # «أكثر من ١٠٠ صفحة»: 101 at least; «على الأقل ١٠٠» keeps 100 (AUDFIX, audit 2026-10-16 P3)
-        if not m_hi and not m_lo and _PAGES_BARE.search(t) and re.search(r"(?:^| )(?:حول|تقريبا|بحدود|around|about)(?: |$)", t):
-            n = int(_PAGES_BARE.search(t).group(1))
-            lo, hi = int(n * 0.8), int(n * 1.2)
+        plo, phi = lo, hi
+        lo, hi = _page_limit_one(text, lo, hi)
+        if lo and hi and lo > hi:
+            if lo != plo and hi == phi:
+                hi = None
+            elif hi != phi and lo == plo:
+                lo = None
     return hi, lo
+
+
+def _page_limit_one(text, lo, hi):
+    """One message of page_limit -> (lo, hi)."""
+    t = " ".join(num_canon(_pages_al(text)).split())
+    if _PAGES_ANY.search(t):
+        lo = hi = None
+    lo, hi, _s_lo, _s_hi, t = _pages54(text, t, lo, hi)   # QADFIX54: the other wordings first; the rest of the message below
+    m_bt = _PAGES_BETWEEN.search(t)
+    if m_bt:
+        a, b = sorted(int(x) for x in m_bt.groups() if x)
+        if a < b:
+            lo, hi = a, b
+            return lo, hi
+    if _PAGES_WORD30.search(t):
+        # QADFIX30 #2 (QAD 2026-11-07 case 2.1): «ما يقل عن ١٠٠ صفحة ولا يزيد عن ٢٠٠»، «من ١٠٠ لين ٢٠٠ صفحة»
+        m_fr = _PAGES_FROM30.search(t)
+        if m_fr:
+            a, b = sorted(int(x) for x in m_fr.groups())
+            if a < b and not (a >= 1000 and b <= 2100):   # «من 1950 إلى 1960» is years
+                lo, hi = a, b
+                return lo, hi
+        m_lo30, m_hi30 = _PAGES_LO30.search(t), _PAGES_HI30.search(t)
+    else:
+        # QADFIX55: «لا يزيد عن ٢٥٠» with a page limit in force and no price, age or year word is a page bound too
+        m_lo30 = m_hi30 = None
+        if (lo or hi) and not _PRICE_WORD.search(t) and not re.search(r"(?:^| )(?:سنه|سنين|سنوات|عمر|عمره|عمرها|years?|ريال|sar)(?: |$)", t):
+            m_lo30, m_hi30 = _PAGES_LO30.search(t), _PAGES_HI30.search(t)
+            m_lo30 = m_lo30 if m_lo30 and 40 <= int(m_lo30.group(1)) <= 3000 else None
+            m_hi30 = m_hi30 if m_hi30 and 40 <= int(m_hi30.group(1)) <= 3000 else None
+    if m_lo30 or m_hi30:
+        if m_lo30:
+            lo = int(m_lo30.group(1))
+        if m_hi30:
+            hi = int(m_hi30.group(1))
+        for m30 in sorted((m for m in (m_lo30, m_hi30) if m), key=lambda m: -m.start()):
+            t = t[:m30.start()] + " " + t[m30.end():]   # «لا يكون أقل من ١٠٠» is not «أقل من ١٠٠» below
+    m_hi, m_lo = _PAGES_UNDER.search(t), _PAGES_OVER.search(t)
+    if m_hi:
+        hi = int(m_hi.group(1))
+        if re.match(r"(?:اقل|تحت|less|under|fewer|below)", m_hi.group(0)):
+            hi -= 1   # «أقل من ١٠٠ صفحة»: 99 at most
+    if m_lo:
+        lo = int(m_lo.group(1))
+        if re.match(r"(?:اكثر|فوق|اكبر|اطول|more|over|longer)", m_lo.group(0)):
+            lo += 1   # «أكثر من ١٠٠ صفحة»: 101 at least; «على الأقل ١٠٠» keeps 100 (AUDFIX, audit 2026-10-16 P3)
+    if not m_hi and not m_lo and _PAGES_BARE.search(t) and re.search(
+            r"(?:^| )و?(?:حول|حوالي|تقريبا|بحدود|حدود|في حدود|حوالين|قرابه|قرابة|around|about|roughly|approximately|approx)(?: |$)", t):
+        n = int(_PAGES_BARE.search(t).group(1))
+        lo, hi = int(n * 0.8), int(n * 1.2)
+    elif not m_hi and not m_lo:
+        # QADFIX53 (QAD 2026-11-28 case 20.2, replay): «طيب أقصر شوي بس تظل طويلة، حول ٨٠٠» — «about N» with no «صفحة» in a message
+        # about a book's length (long / shorter / longer) and no price is that many pages (QADFIX51's window)
+        m53 = re.search(r"(?:^| )و?(?:حول|حوالي|تقريبا|بحدود|حدود|في حدود|حوالين|قرابه|around|about|roughly|approximately) (\d{2,4})(?: |$)", t)
+        if (m53 and 50 <= int(m53.group(1)) <= 3000 and not _PRICE_WORD.search(t)
+                and re.search(r"(?:^| )[وفب]?(?:ال)?(?:طويل|طويله|اطول|قصير|قصيره|اقصر|ضخم|ضخمه|حجم|long|longer|short|shorter|length)(?: |$)", t)):
+            n = int(m53.group(1))
+            lo, hi = int(n * 0.8), int(n * 1.2)
+    return lo, hi
+
+
+def pages_about54(user_messages):
+    """QADFIX54 (QAD 2026-11-29 case 12.1; QADFIX53 20.2 partly): the page window in force comes from «about N pages» («عدد صفحاتها تقريبا
+    ٤٠٠»، «حوالي ٣٠٠ صفحة») -> N (the books nearest to N come first), else None."""
+    hi, lo = page_limit(user_messages)
+    if not (hi and lo):
+        return None
+    for k in range(len(user_messages), 0, -1):
+        if page_limit(user_messages[:k - 1]) != (hi, lo) or k == 1:
+            t = " ".join(num_canon(_pages_al(user_messages[k - 1])).split())
+            for m in re.finditer(r"(?:^| )و?(?:حول|حوالي|تقريبا|بحدود|حدود|في حدود|حوالين|قرابه|يقارب|نحو|around|about|roughly|approximately|approx)"
+                                 r" (\d{2,4})(?= |$)|(?:^| )(\d{2,4}) (?:صفحه|صفحات|pages) (?:تقريبا|او قريب|او حولها|ish|or so)(?= |$)", t):
+                n = int(m.group(1) or m.group(2))
+                if (int(n * 0.8), int(n * 1.2)) == (lo, hi):
+                    return n
+            m = re.search(r"(?:^| )(\d{2,4}) (?:صفحه|صفحات|pages)", t)
+            if m and re.search(r"(?:^| )و?(?:حول|حوالي|تقريبا|بحدود|حدود|في حدود|قرابه|around|about|roughly|approximately)(?: |$)", t):
+                n = int(m.group(1))
+                if (int(n * 0.8), int(n * 1.2)) == (lo, hi):
+                    return n
+            return None
+    return None
 
 
 def _pages_al(text):
     """QADFIX27 (QAD 2026-11-05 cases 15.1–15.2, grave): «فوق السبعمية صفحة»، «فوق الألف صفحة» — a number word with «ال» right
     before «صفحة» is that number (num_canon itself keeps «ال» words as they are, titles rely on it)."""
-    toks = normalize(text or "").split()
+    toks = normalize(re.sub(r"[؟?!،,]", " ", text or "")).split()
+    for k, w in enumerate(toks):
+        # QADFIX56 (QAD 2026-12-01 case 3.1–3.3): «تحت المية وخمسين ورقة» — a sheet («ورقة / أوراق») after a number is a page
+        if w in ("ورقه", "ورقات", "اوراق", "وريقه") and k and (toks[k - 1].isdigit() or toks[k - 1] in _NUM or toks[k - 1][1:] in _NUM
+                                                             or toks[k - 1][2:] in _NUM):
+            toks[k] = "صفحه"
     for k, w in enumerate(toks):
         if (w.startswith("ال") and w[2:] in _NUM and len(w) > 4 and k + 1 < len(toks)
                 and re.match(r"(?:صفحه|صفحات|ص|pages?)$", toks[k + 1])):
             toks[k] = w[2:]
+        elif (w.startswith("ال") and w[2:] in _NUM and len(w) > 4 and _NUM[w[2:]] >= 50
+              and ((k and toks[k - 1] in _LIMIT_BEFORE55)
+                   or (k + 1 < len(toks) and toks[k + 1][:1] == "و" and toks[k + 1][1:] in _NUM and _NUM[toks[k + 1][1:]] < _NUM[w[2:]]))):
+            # QADFIX55 (case 2.3): «أطول وحدة تحت الميتين وخمسين؟»، «فوق الثلاثمية» — a number word with «ال» after a limit word or
+            # before the rest of its compound is that number
+            toks[k] = w[2:]
+        elif (w.startswith("ال") and w[2:] in _NUM and _NUM[w[2:]] < 10 and k and toks[k - 1] in _LIMIT_BEFORE55
+              and k + 1 < len(toks) and toks[k + 1] in ("ميه", "مئه", "مايه", "مائه", "ميت", "الف", "الاف")):
+            # QADFIX56 (QAD 2026-12-01 case 3.3): «أطولها تحت الثلاث مية؟» — «الثلاث» before its multiplier is three (hundred)
+            toks[k] = w[2:]
     return " ".join(toks)
+
+
+def bound_said56(text):
+    """QADFIX56 (case 3.3): the message itself says a page bound — a limit word and a number of pages («تحت الثلاث مية»، «أقل من ٣٠٠»،
+    "under 300"), whether or not «صفحة» is written."""
+    t = " " + " ".join(num_canon(_pages_al(text)).split()).lower() + " "
+    m = _BOUND56.search(t)
+    return bool(m) and 40 <= int(m.group(1)) <= 3000
+
+
+_BOUND56 = re.compile(r" (?:تحت|فوق|دون|لين|لحد|حتي|اقل من|اكثر من|اكبر من|ما يتعدي|ما تتعدي|ما يزيد عن|ما تزيد عن|under|below|over|above"
+                      r"|up to|less than|more than|fewer than) (\d{2,4})(?= )")
+
+
+_LIMIT_BEFORE55 = {normalize(w) for w in "تحت فوق من عن لين لحد لحدود حدود بحدود حوالي تقريبا يتعدى تتعدى يتجاوز تتجاوز يزيد تزيد يقل تقل "
+                   "دون".split()}
 
 
 # QADFIX27 (QAD 2026-11-05 case 15.3, grave): «وش أطول رواية عندكم؟» — the longest, ordered from page_count like «الأقصر»;
 # «أطول منها / أطول شوي» is longer than the books shown
-_LONGEST = re.compile(r"(?:^| )[وفب]?(?:ال)?اطول(?: |$)|(?:^| )longest(?: |$)"   # QADFIX31 #1: «وأطول»
+_LONGEST = re.compile(r"(?:^| )[وفب]?(?:ال)?اطول(?:ها|هم|هن)?(?: |$)|(?:^| )longest(?: |$)"   # QADFIX31 #1: «وأطول»; QADFIX56: «أطولها»
                       # QADFIX32 #2 (QAD 2026-11-09 case 1.1, grave): «كم صفحة أضخم كتاب تاريخ عندكم؟» → «تاريخ البشرية» 640 pages
                       # «من الخيارات المتاحة لي» while «الأنوار والمراقب» has 2,120: «أضخم / أسمك / أكبر كتاب / أكثر صفحات» is the longest too
                       # («أكبر» and «أسمك» alone are not: «أكبر كاتب»، «وش اسمك؟» — only with a book word, the size or the pages)
@@ -1117,6 +1788,44 @@ def longest_asked(text):
     if _LONGER.search(t):
         return "longer"
     return "longest" if _LONGEST.search(t) else None
+
+
+# QADFIX48 (QAD 2026-11-23 case 4.1, medium; the QADFIX45 6.1 / QADFIX47 12.1 family, back a third time): «أبغى رواية حرب ضخمة، من النوع
+# اللي تقعد معاها شهر كامل» → 496 / 487 pages while «أزينكور» (1030) is in stock — a big book wished for in any wording is the longest
+# order (from page_count, over every book on the subject the request allows), not a hint the model may or may not read as «longest»
+_BIG48 = re.compile(
+    r"(?:^| )[وفب]?(?:ال)?(?:ضخم|ضخمه|ضخام|سميك|سميكه|تخين|تخينه)(?: |$)"
+    r"|(?:^| )(?:مجلد|كتاب|روايه|ملحمه) (?:كبير|كبيره|ضخم|ضخمه|طويل|طويله) (?:مره|مرره|جدا|حيل|وايد|بالحيل)(?: |$)"
+    r"|(?:^| )(?:طويل|طويله) (?:مره|مرره|جدا|حيل|وايد|بالحيل)(?: |$)"
+    r"|(?:تقعد|اقعد|يقعد|تجلس|اجلس|تاخذ|ياخذ|اخذ|يطول|تطول|نطول|يكفيني|تكفيني|تعيش|اعيش) (?:\S+ ){0,2}"
+    r"(?:شهر|شهرين|اسابيع|اسبوعين|الشهر|شهور)(?: |$)"
+    r"|(?:كل|كلما) ?ما (?:طال|طالت|كبر|كبرت|زاد|زادت)(?: \S+)? (?:احسن|افضل|زين|اجمل)"
+    r"|(?:^| )(?:huge|massive|chunky|thick|doorstop|doorstopper|hefty|tome|really long|very long|super long)(?: |$)"
+    r"|(?:the longer the better|last me a month|keep me busy for (?:a|the) month|for a whole month)")
+_NOT_BIG48 = re.compile(r"(?:^| )(?:مو|مب|مش|ما|لا|غير|بدون|بلا|not|no|nothing|isn't|without) (?:\S+ )?(?:\S+ )?"
+                        r"(?:ضخم|ضخمه|سميك|سميكه|طويل|طويله|huge|massive|thick|long)(?: |$)")
+
+
+# QADFIX48 (QAD 2026-11-23 case 20.2, minor): «طيب وش اشهر رواية له؟» (Mahfouz) → «ما أقدر أحدد أشهر رواية» + two lesser ones: the best
+# known of an author's works asked («أشهر رواية / كتاب / عمل له»، "his most famous novel"; never «أشهر» = months)
+_FAMOUS48 = re.compile(r"(?:^| )[وب]?(?:ال)?اشهر (?:روايه|روايات|كتاب|كتب|عمل|اعمال|اعماله|رواياته|كتبه|شي|قصه|ديوان|واحد|وحده)(?: |$)"
+                       r"|(?:^| )(?:ال)?اشهر(?:ها|هم|ه) |(?:^| )(?:ايش|وش|ما|مين|ايه) (?:هي |هو )?(?:ال)?اشهر(?: |$)"
+                       r"|most (?:famous|popular|well[- ]known)|best[- ]known|(?:his|her|their) (?:famous|best[- ]known) ")
+
+
+def famous_asked48(text):
+    """«وش اشهر رواية له؟»، "what's his most famous book?" -> True; «قبل ثلاثة أشهر» -> False (QADFIX48)."""
+    t = " ".join(normalize(re.sub(r"[؟?!.،,]", " ", text or "")).lower().split())
+    return bool(_FAMOUS48.search(" " + t + " "))
+
+
+def big_asked48(text):
+    """QADFIX48 (case 4.1): «رواية حرب ضخمة»، «تقعد معاها شهر كامل»، «كل ما طالت أحسن»، "a huge war novel" -> True;
+    «كلاسيكية بس مو ضخمة»، «مو طويلة مره» -> False."""
+    t = " ".join(num_canon(_pages_al(re.sub(r"[؟?!.،,]", " ", text or ""))).lower().split())
+    if not t or _NOT_BIG48.search(t) or shortest_asked(text):
+        return False
+    return bool(_BIG48.search(t))
 
 
 _BRANCH = re.compile(r"(?:^| )(?:ب|في |ف)?(?:ال)?(?:فرع|فئه|فئة|مجال)\s+((?:ال)?[^\s]{3,}(?: (?:ال)?(?:شاب|شابه|عربيه|العربيه))?)"
@@ -1842,9 +2551,17 @@ _AR_ORIGIN = re.compile(r"\barabic (?:\w+ )?(?:novels?|books?|literature|fiction
 _AR_COPY = re.compile(r"\bin arabic\b|\barabic (?:edition|version|translation|copy|copies)\b|\btranslated (?:in|into) arabic\b", re.IGNORECASE)
 
 
+# QADFIX54 (QAD 2026-11-29 case 39.2, grave): "Arabic books are fine too" after English books for a boy of 10 → the football books
+# (Widmark's «لغز كرة القدم», Swedish, our copy Arabic) were all dropped as «not first written in Arabic»: an allowance on the copies
+# («are fine / ok / work too», "Arabic is fine", "Arabic ones are ok as well") opens the Arabic copies, it asks no original language
+_AR_ALLOW54 = re.compile(r"\barabic (?:\w+ )?(?:ones?|books?|novels?|stories|copies|editions?)?\s*(?:is|are|would be|will be|s)?\s*"
+                         r"(?:fine|ok|okay|alright|good|great|acceptable|welcome|works?)(?: too| also| as well)?\b"
+                         r"|\b(?:also|too)\s+arabic\b|\barabic (?:\w+ )?(?:too|as well)\b|\b(?:any language|either language)\b", re.IGNORECASE)
+
+
 def arabic_origin_asked(text):
     t = str(text or "")
-    return bool(_AR_ORIGIN.search(t)) and not _AR_COPY.search(t)
+    return bool(_AR_ORIGIN.search(t)) and not _AR_COPY.search(t) and not _AR_ALLOW54.search(t)
 
 
 # CHATFIX31 (1a): the card's «why this book» line. The labels come from the scoring (score_book, score_profile_card, the subject
@@ -2006,3 +2723,357 @@ def trim_reply(reply, titles=(), over=TRIM_OVER, to=TRIM_TO):
         return text, []
     out = "".join(parts[k] for k in keep).strip()
     return re.sub(r"[ \t]{2,}", " ", out), list(reversed(dropped))
+
+
+# ---------------------------------------------------------------------------
+# QADFIX55 (QAD 2026-11-30 case 45.1, grave): «قصص قصيرة جدًا، القصة صفحة أو صفحتين» — the form asked, never a subject
+# ---------------------------------------------------------------------------
+_VERY_SHORT55 = re.compile(
+    r"(?:^| )(?:ال)?(?:قصص|قصه|قصيصات|نصوص|حكايات|حكايه)(?: \S+)? (?:ال)?(?:قصيره|قصار) جدا(?: |$)"
+    r"|(?:^| )(?:ال)?(?:قصص|قصه|نصوص) (?:ال)?(?:ومضه|الومضه|ومضات)(?: |$)|(?:^| )(?:ال)?(?:ومضه|ومضات)(?: (?:قصصيه|ادبيه))?(?: |$)"
+    r"|(?:^| )(?:ال)?(?:قصه|القصه|كل قصه) (?:\S+ )?(?:صفحه|صفحتين|سطر|سطرين|اسطر|كم سطر|نص صفحه|كم صفحه)(?: |$)"
+    r"|(?:^| )(?:flash fiction|micro ?fiction|microfiction|very short stories|short short stories|tiny stories|one page stories|one-page stories)(?: |$)"
+    r"|(?:^| )(?:stories|story) (?:of |that are |that s |are )?(?:a page|one page|a page or two|one or two pages|a few lines)(?: |$)")
+
+
+def very_short55(text):
+    """«قصص قصيرة جدًا»، «القصة صفحة أو صفحتين»، «قصص ومضة»، "flash fiction" -> True: the stories asked for are very short (a form)."""
+    t = " ".join(normalize(re.sub(r"[؟?!.،,:;()«»\"]", " ", text or "")).split()).lower()
+    return bool(t) and bool(_VERY_SHORT55.search(t))
+
+
+_VS_REC55 = re.compile(r"قصيره جدا|قصيرة جدا|قصص قصيره جدا|(?:^| )(?:ال)?ومضه(?: |$)|(?:^| )(?:ال)?ومضات(?: |$)|flash fiction|micro ?fiction|very short")
+
+
+def very_short_record55(book):
+    """A book whose own record says its stories are very short (title, subgenres, keywords, summary)."""
+    txt = " ".join(normalize(str(book.get(k) or "")) for k in ("title", "subgenres", "keywords", "summary", "hook")).lower()
+    return bool(_VS_REC55.search(txt))
+
+
+# ---------------------------------------------------------------------------
+# QADFIX55 (QAD 2026-11-30 case 6.2, grave): the angle a book takes on its subject, never a subject itself
+# ---------------------------------------------------------------------------
+_ANGLE_IN55 = re.compile(
+    r"(?:^| )(?:من )?(?:وجهه نظر|منظور|زاويه) (?:\S+ )?(?:اصحابها|اصحابه|مؤيديها|مؤيديه|مؤيدي|المؤيدين|انصارها|انصاره|المدافعين|معتنقيها|اهلها)(?: |$)"
+    r"|(?:^| )(?:بقلم|يكتبها|كتبها|يعرضها|يشرحها) (?:\S+ )?(?:اصحابها|اصحابه|مؤيديها|مؤيديه|انصارها|المؤمنين بها|مؤسسيها|منظريها)(?: |$)"
+    r"|(?:^| )(?:مو|مب|مش|ما|لا|بدون|بلا|غير) (?:\S+ )?(?:ينتقدها|ينتقده|ينقدها|ينقده|يهاجمها|يهاجمه|نقد|انتقاد|ضدها|ضده)(?: |$)"
+    r"|(?:^| )من الداخل(?: |$)|(?:^| )(?:by its (?:own )?(?:supporters|advocates|founders|believers)|from (?:the )?(?:inside|within)"
+    r"|(?:from )?(?:a|the) (?:supporter s|supporters |sympathetic )(?:point of view|perspective|view)|not (?:a )?critic(?:al|ism|ique)?"
+    r"|sympathetic (?:account|view|book)|(?:in|on) (?:its|their) own terms)(?: |$)")
+_CRITIC_REC55 = re.compile(r"في نقد|نقد (?:ال)?(?:شيوعيه|ماركسيه|الفكره|النظريه|الفكر)|ينتقد (?:ال)?(?:شيوعيه|ماركسيه|النظريه|الفكره)|اخفاق|خيبه|انشقاق|انشقاقه"
+                           r"|(?:^| )هوي(?: |$)|المعبود الذي|سقوط (?:ال)?(?:شيوعيه|ماركسيه|الاتحاد السوفي)|ضد (?:ال)?(?:شيوعيه|ماركسيه)|critique of|against")
+_ADVOCATE_REC55 = re.compile(r"بتوجه|يعبر عن فكر|يعبّر عن فكر|يدعو|يدافع|دفاع عن|في مرحلته|من منظور|بيان|منظر|مؤسس|advocat|manifesto")
+
+
+def angle_within55(text):
+    """«من وجهة نظر أصحابها»، «مو ينتقدها»، «بقلم أصحابها»، "from the inside", "not critical" -> True: the subject as its own people present it."""
+    t = " ".join(normalize(re.sub(r"[؟?!.،,:;()«»\"]", " ", text or "")).split()).lower()
+    return bool(t) and bool(_ANGLE_IN55.search(t))
+
+
+# ---------------------------------------------------------------------------
+# QADFIX56 (QAD 2026-12-01 case 6.1, grave; the QADFIX55 6.2 family): «كتاب يدافع عن الرأسمالية، يكتبه واحد مؤمن فيها مو ناقد لها» → the
+# subject «الدفاع عن الرأسمالية» and the kind «فكر» (never said) → two critiques, «أطلس متململًا» left out. QADFIX55 read the angle only in
+# a follow-up and only in the words «من وجهة نظر أصحابها / مو ينتقدها». The stance a book takes on an idea — for it (defends, believes in,
+# not a critic) or against it (a critique, against) — is an order among the books on that idea, in the first message and after it: never
+# a word of the subject, never a kind of book the visitor did not name
+# ---------------------------------------------------------------------------
+_PRO56 = re.compile(
+    r"(?:^| )(?:ي|ت|ن)?دافع(?:ون)? عن|(?:^| )(?:ال)?دفاع عن|(?:^| )(?:ال)?مدافع(?:ين|ون|ه)? عن"
+    r"|(?:^| )(?:مؤيد|مؤيده|مؤيدين|المؤيدين|يؤيد|تؤيد|يؤيدها|يؤيده|مناصر|يناصر|يناصرها|يمجد|تمجد|يمجدها|يمدح|يمدحها|يمتدح)(?: |$)"
+    r"|(?:^| )(?:مؤمن|مؤمنه|مؤمنين|مقتنع|مقتنعين) (?:ب\S*|في\S*)(?: |$)"
+    r"|(?:^| )(?:مو|مب|مش|ما|لا|بدون|بلا|غير|ليس|مهو) (?:\S+ )?(?:ناقد|ناقده|ناقدا|منتقد|منتقدا|ينقد|ينقدها|ينتقد|ضد|ضدها|ضده|معارض|يعارض|يهاجم|يهاجمها)(?: |$)"
+    r"|(?:^| )(?:in defen[cs]e of|defend(?:s|ing)?|in favou?r of|champion(?:s|ing)?|advocat(?:e|es|ing)|praising|pro (?=\S))"
+    r"|(?:^| )(?:a |by a |by an )?(?:believer|supporter|proponent|advocate|defender) (?:in|of)(?: |$)|(?:^| )not (?:a |an )?(?:critic|critical|critique|against|hostile)")
+_CON56 = re.compile(
+    r"(?:^| )(?:ينتقد|تنتقد|ينتقدها|ينقد|ينقدها|ناقد|ناقده|منتقد|في نقد|نقد|ينسف|يهاجم|يهاجمها|يفضح|ضد|معارض|يعارض|مناهض|يناهض)(?: |$)"
+    r"|(?:^| )(?:critique of|critical of|criticism of|critici[sz]es|criticizing|criticising|against|attacks?|attacking|anti (?=\S))")
+
+
+def angle56(text):
+    """«يدافع عن …»، «مؤمن فيها»، «مو ناقد لها»، "in defence of" -> 'pro'; «ينتقد …»، «ضد …»، "a critique of" -> 'con'; else None."""
+    t = " ".join(normalize(re.sub(r"[؟?!.،,:;()«»\"\-]", " ", text or "")).split()).lower()
+    if not t:
+        return None
+    if _PRO56.search(t) or angle_within55(text):
+        return "pro"
+    return "con" if _CON56.search(t) else None
+
+
+_ANGLE_WORDS56 = {normalize(w) for w in (
+    "دفاع الدفاع يدافع تدافع يدافعون ندافع مدافع المدافع مدافعين المدافعين مدافعه مؤيد مؤيده المؤيد مؤيدين المؤيدين مؤيدي تاييد التاييد "
+    "يؤيد تؤيد مناصر مناصره يمجد تمجد تمجيد مدح يمدح مؤمن مؤمنين المؤمنين مقتنع ناقد ناقده الناقد نقد ينتقد تنتقد انتقاد الانتقاد ضد "
+    "معارض معارضه المعارض مناهض مناهضه المناهض عن من لها له فيها بها منظور زاويه وجهه نظر لا مو مش مب "
+    "defence defense defending defends defend pro against critique critical criticism of in favour favor praise support supporting supportive"
+).split()}
+
+
+def strip_angle56(phrase):
+    """«الدفاع عن الرأسمالية» -> «الرأسمالية»; a phrase of stance words only -> ''."""
+    words = [w for w in str(phrase or "").split() if normalize(w).strip() not in _ANGLE_WORDS56]
+    return " ".join(words).strip(" ،,.")
+
+
+_KIND_WORDS56 = {
+    "رواية": r"روايه|روايات|رواي|novel|novels|fiction", "قصص قصيرة": r"قصص|قصه|قصيصات|stories|story", "شعر": r"شعر|ديوان|دواوين|قصائد|قصيده|poetry|poems|poet",
+    "سيرة ذاتية": r"سيره|سير|مذكرات|biography|memoir|autobiography", "مذكرات": r"مذكرات|memoir", "تاريخ": r"تاريخ|تاريخي|history|historical",
+    "فكر": r"فكر|فكري|فكريه|فكره|افكار|فلسفه|فلسفي|فلسفيه|thought|philosophy|philosophical|essays?", "دين": r"دين|ديني|دينيه|اسلامي|religion|religious",
+    "علوم": r"علم|علوم|علمي|science|scientific", "اقتصاد": r"اقتصاد|اقتصادي|economics|economy", "علم نفس": r"نفس|نفسي|psychology",
+}
+
+
+def kind_said56(genre, text):
+    """The visitor's own words name this kind of book («رواية» in «أبي رواية …», "a novel")."""
+    t = " " + " ".join(normalize(re.sub(r"[؟?!.،,:;()«»\"]", " ", text or "")).split()).lower() + " "
+    rx = _KIND_WORDS56.get(genre)
+    if not rx:
+        ws = [strip_al(w) for w in normalize(genre).split() if len(strip_al(w)) >= 3]
+        return any(re.search(r" [وبلف]?(?:ال)?" + re.escape(w[:4]), t) for w in ws)
+    return bool(re.search(r" [وبلفك]?(?:ال)?(?:" + rx + r")(?= )", t))
+
+
+# a stance word in a book's record, with the words after it (its object); a stance word with no object said
+_PRO_OBJ56 = re.compile(r"(?:^| )(?:تمجد|يمجد|تمجيد|يدافع عن|تدافع عن|المدافعه عن|المدافع عن|مدافع عن|دفاع عن|مؤيد|مؤيدا|يؤيد|تؤيد|مدح|يمدح|انتصار"
+                        r"|in defen[cs]e of|defends?|praises?|champions?)((?: \S+){1,3})")
+# (an author who speaks for a school — «بتوجه ماركسي»، «يعبّر عن فكر …»، «يدعو إلى …» — counts when the school is the idea asked)
+_PRO_GEN56 = re.compile(r"(?:^| )(?:بتوجه|يعبر عن فكر|يعبر عن|يدعو الي|يدعو|منظر|بيان|advocates?|manifesto of)((?: \S+){1,3})")
+_CON_OBJ56 = re.compile(r"(?:^| )(?:في نقد|نقد|ينتقد|تنتقد|ضد|ما بعد|سقوط|انهيار|يهاجم|critique of|against)((?: \S+){1,3})")
+_CON_GEN56 = re.compile(r"اخفاق|خيبه|انشقاق|افقرت|افقر|استغلال|المعبود الذي|critique|critical of")
+
+
+def angle_rank56(book, stance="pro", ideas=()):
+    """0: the book's record takes the stance asked (for / against the idea); 1: neutral or both; 2: the other stance. With the ideas
+    asked, a stance word counts fully only when the idea is among the words after it («تمجد الفرد والرأسمالية» for capitalism; «نقد
+    ليبرالي للماركسية» is no critique of capitalism)."""
+    txt = " ".join(normalize(str(book.get(k) or "")) for k in ("title", "summary", "keywords", "hook")).lower()
+    stems = {strip_al(normalize(i))[:5] for i in ideas if len(strip_al(normalize(i))) >= 4}
+    def on_idea(words):
+        if not stems:
+            return True
+        for w in words.split():
+            w = w[1:] if w[:1] in "وبل" and len(w) > 4 else w
+            if strip_al(w)[:5] in stems:
+                return True
+        return False
+    pro_obj = any(on_idea(m.group(1)) for m in _PRO_OBJ56.finditer(txt))
+    con_obj = any(on_idea(m.group(1)) for m in _CON_OBJ56.finditer(txt))
+    school = any(on_idea(m.group(1)) for m in _PRO_GEN56.finditer(txt))
+    # (the critique words with no object — «إخفاق، خيبة، أفقرت، استغلال» — are strong; a school's voice «بتوجه ماركسي» is weaker)
+    diff = (2 * pro_obj + school) - (2 * con_obj + 2 * bool(_CON_GEN56.search(txt)))
+    if stance == "con":
+        diff = -diff
+    return 0 if diff >= 1 else (2 if diff <= -1 else 1)
+
+
+def name_skel56(word):
+    """QADFIX56 (case 7.1): a name's skeleton — «أينشتاين / آينشتاين / أينشتين / اينشتاين» -> one form: the first letter, then the
+    letters without long vowels and hamza seats (a word of five letters or more; shorter words as they are)."""
+    w = strip_al(normalize(word or "").strip())
+    if len(w) < 5:
+        return w
+    return w[0] + re.sub(r"[اويءئؤى]", "", w[1:])
+
+
+def angle_rank55(book):
+    """0: its record shows a proponent's book; 1: neutral; 2: a critique of the subject (by its summary / keywords / title)."""
+    txt = " ".join(normalize(str(book.get(k) or "")) for k in ("title", "summary", "keywords", "hook")).lower()
+    if _CRITIC_REC55.search(txt):
+        return 2
+    return 0 if _ADVOCATE_REC55.search(txt) else 1
+
+
+# ---------------------------------------------------------------------------
+# QADFIX55 (QAD 2026-11-30 case 46.2, medium): «طيب ديوان لشاعر عباسي ثاني؟» → modern poets (لميعة عباس عمارة) while «ديوان الحلاج» (790) is
+# in stock: our records keep no poet's era, so an era of Arabic poetry said with poetry leads to its well-known poets by name (a closed list)
+# ---------------------------------------------------------------------------
+_ERA_POETS55 = {
+    "عباسي": "المتنبي|ابو الطيب|ابو نواس|ابو تمام|البحتري|المعري|ابو العلاء|ابن الرومي|الحلاج|بشار بن برد|ابو العتاهيه|ابن المعتز|الشريف الرضي"
+             "|ابو فراس|ديك الجن|العباس بن الاحنف|مهيار الديلمي|رابعه العدويه",
+    "جاهلي": "امرؤ القيس|امرئ القيس|امرئ|عنتره|زهير بن ابي سلمي|طرفه بن العبد|لبيد|النابغه|الاعشي|عمرو بن كلثوم|الحارث بن حلزه|الشنفري"
+             "|تابط شرا|حاتم الطائي|الخنساء|المعلقات|معلقات",
+    "اموي": "جرير|الفرزدق|الاخطل|عمر بن ابي ربيعه|جميل بثينه|مجنون ليلي|قيس بن الملوح|ذو الرمه|كثير عزه|الكميت|الطرماح|ليلي الاخيليه",
+    "اندلسي": "ابن زيدون|ولاده|ابن خفاجه|ابن عبد ربه|لسان الدين|ابن الخطيب|ابن هاني|المعتمد بن عباد|ابن حزم|ابن سهل|ابن الابار|الرصافي البلنسي",
+}
+_ERA_WORD55 = re.compile(r"(?:^| )[وبل]?(?:ال)?(?P<era>عباسي|عباسيه|عباسيين|العصر العباسي|جاهلي|جاهليه|جاهليين|اموي|امويه|امويين|اندلسي|اندلسيه|اندلسيين)(?: |$)"
+                         r"|(?:^| )(?P<en>abbasid|pre islamic|jahili|umayyad|andalusian)(?: |$)")
+_POETRY_WORD55 = re.compile(r"(?:^| )[وبل]?(?:ال)?(?:شعر|شعري|شعريه|شاعر|شاعره|شعراء|ديوان|دواوين|قصائد|قصيده|poetry|poet|poets|poems|diwan)(?: |$)")
+
+
+# ---------------------------------------------------------------------------
+# QADFIX56 (QAD 2026-12-01 case 11.1, medium): «أبي أقرا عن حياة أطباء العرب القدامى، الزهراوي والرازي مثلا» → modern Saudi health memoirs
+# («أطباء» in their summaries) while 670 «ابن سينا أو الطريق إلى أصفهان» is in stock: «القدامى / الأوائل / التراث / زمان» with a kind of
+# learned people (physicians, scientists, philosophers, travellers) is an era — its well-known figures by name lead (a closed list, as
+# era_poets55: our records keep no person's era)
+# ---------------------------------------------------------------------------
+_HERITAGE56 = {
+    "طب": "ابن سينا|الرازي|ابو بكر الرازي|الزهراوي|ابن النفيس|ابن زهر|ابن البيطار|حنين بن اسحاق|ابن الجزار|ابن ابي اصيبعه|الطب العربي"
+          "|الطب الاسلامي|الطب عند العرب",
+    "علم": "ابن سينا|الرازي|الزهراوي|ابن النفيس|الخوارزمي|البيروني|ابن الهيثم|جابر بن حيان|الادريسي|الفارابي|الكندي|عمر الخيام|ثابت بن قره"
+           "|البتاني|ابن رشد|علماء المسلمين|العلماء المسلمين|العلماء العرب|علماء العرب|العلوم عند العرب|الحضاره الاسلاميه",
+    "فلسفه": "الفارابي|ابن رشد|ابن سينا|الكندي|الغزالي|ابن طفيل|ابن باجه|ابن عربي|اخوان الصفا|الفلسفه الاسلاميه|الفلسفه العربيه|ابن خلدون",
+    "رحله": "ابن بطوطه|ابن جبير|ابن فضلان|المسعودي|ياقوت الحموي|الادريسي|المقدسي|الرحاله العرب|الرحالة العرب|رحله ابن",
+}
+_HER_KIND56 = re.compile(r"(?:^| )[وبل]?(?:ال)?(?:(?P<tb>اطباء|طبيب|اطبائنا|الطب|طب)|(?P<ilm>علماء|علمائنا|العلماء)"
+                         r"|(?P<fl>فلاسفه|فيلسوف|فلاسفتنا|فلسفه)|(?P<rh>رحاله|الرحاله|رحالين))(?: |$)"
+                         r"|(?:^| )(?P<en_tb>physicians?|doctors?|medicine)|(?:^| )(?P<en_ilm>scientists?|scholars?)|(?:^| )(?P<en_fl>philosophers?)"
+                         r"|(?:^| )(?P<en_rh>travell?ers?|explorers?)")
+_HER_ERA56 = re.compile(r"(?:^| )(?:ال)?(?:قدامي|قدماء|اوائل|تراث|تراثي|تراثيين|العصر الذهبي|زمان|القرون الوسطي|الحضاره الاسلاميه)(?: |$)"
+                        r"|(?:^| )(?:ancient|medieval|classical|golden age|early muslim|islamic golden)(?: |$)")
+_HER_ARAB56 = re.compile(r"(?:^| )[وبل]?(?:ال)?(?:عرب|عربي|عربيه|مسلمين|مسلمون|اسلام|اسلامي|اسلاميه|المسلمين|arab|arabs|arabic|muslim|muslims|islamic)(?: |$)")
+
+
+def heritage56(text):
+    """«أطباء العرب القدامى»، «علماء المسلمين الأوائل»، "medieval Muslim scientists" -> (the kind, a regex of its figures' names), else None."""
+    t = " ".join(normalize(re.sub(r"[؟?!.،,:;()«»\"]", " ", text or "")).split()).lower()
+    m = _HER_KIND56.search(t)
+    if not m or not _HER_ERA56.search(t) or not _HER_ARAB56.search(t):
+        return None   # (an Arab / Muslim word too: «الفلاسفة القدامى» alone may be the Greeks)
+    g = m.lastgroup or ""
+    kind = {"tb": "طب", "ilm": "علم", "fl": "فلسفه", "rh": "رحله"}[g.replace("en_", "")]
+    return kind, re.compile(r"(?:^| )[وبل]?(?:" + _HERITAGE56[kind] + r")(?= |$)")
+
+
+def era_poets55(text):
+    """«ديوان لشاعر عباسي»، «شعر جاهلي»، "an Abbasid poet" -> (the era, a regex of its well-known poets' names), else None."""
+    t = " ".join(normalize(re.sub(r"[؟?!.،,:;()«»\"]", " ", text or "")).split()).lower()
+    m = _ERA_WORD55.search(t)
+    if not m or not _POETRY_WORD55.search(t):
+        return None
+    w = m.group("era") or {"abbasid": "عباسي", "pre islamic": "جاهلي", "jahili": "جاهلي", "umayyad": "اموي", "andalusian": "اندلسي"}[m.group("en")]
+    era = next(k for k in _ERA_POETS55 if w.replace("العصر ", "").startswith(k[:4]))
+    return era, re.compile(r"(?:^| )[وبل]?(?:" + _ERA_POETS55[era] + r")(?= |$)")
+
+
+# ---------------------------------------------------------------------------
+# QADFIX55 (QAD 2026-11-30 case 48.1, medium): "I'm 14 and I like horror but nothing too scary" → Mexican Gothic (adult shelf) first —
+# «مو مخيف كثير» is a limit on how intense the scare is, so the gentle spooky books for his age come first
+# ---------------------------------------------------------------------------
+_MILD_SCARE55 = re.compile(
+    r"(?:^| )(?:nothing|not|isn t|is not|but not) (?:too |that |very |super )?(?:scary|frightening|creepy|gory|intense|dark)(?: |$)"
+    r"|(?:^| )(?:mild|light|gentle|soft|cozy|cosy) (?:horror|scary|spooky|ghost)|(?:^| )a (?:little|bit) (?:scary|spooky|creepy)(?: |$)"
+    r"|(?:^| )(?:مو|مب|مش|ما|لا|بدون|بس مو|بس ما) (?:يكون |تكون )?(?:مخيف|مخيفه|مرعب|مرعبه|مفزع|مفزعه|دموي|دمويه|رعب)(?: (?:كثير|مره|مرررره|بزياده|زياده|جدا|حيل|واجد|قوي))?(?: |$)"
+    r"|(?:^| )(?:رعب|مخيف|مخيفه) (?:خفيف|خفيفه|بسيط|بسيطه|لطيف|لطيفه|شوي)(?: |$)|(?:^| )(?:مخيف|مخيفه) (?:شوي|قليلا|قليل|حبه)(?: |$)")
+_SCARY_REC55 = re.compile(r"رعب|مرعب|مخيف|مخيفه|اشباح|شبح|مقبره|مسكون|مسكونه|غريبه|ارواح|ghost|horror|spooky|haunted|creepy|scary|graveyard")
+
+
+def mild_scare55(text):
+    """"nothing too scary", «مو مخيف كثير»، «رعب خفيف» -> True."""
+    t = " ".join(normalize(re.sub(r"[؟?!.،,:;()«»\"]", " ", text or "")).split()).lower().replace("'", " ")
+    return bool(t) and bool(_MILD_SCARE55.search(t))
+
+
+def scary_record55(book):
+    txt = " ".join(normalize(str(book.get(k) or "")) for k in ("title", "subgenres", "keywords", "summary", "hook")).lower()
+    return bool(_SCARY_REC55.search(txt))
+
+
+# ---------------------------------------------------------------------------
+# QADFIX57 (QAD 2026-12-02)
+# ---------------------------------------------------------------------------
+_FOOT57 = re.compile(r"(^| )([وبل]?(?:ال)?)(?:كره|كرة|كوره|كورة) (ال)?قدم(?= |$)")
+
+
+def football_word57(text):
+    """Case 36.2: a subject shown to the model as normalized («كره القدم» — «hate») is said «كرة القدم»; «كورة القدم» likewise."""
+    return _FOOT57.sub(lambda m: m.group(1) + m.group(2) + "كرة " + (m.group(3) or "") + "قدم", str(text or ""))
+
+
+_COPY_OF_IT57 = re.compile(
+    r"(?:^| )(?:منه|منها|له|لها|عنه)(?: |$).*(?:نسخه|نسخ|طبعه|ترجمه|بالانجليزي|بالانجليزيه|بالانقليزي|بالانكليزي|بالعربي|بالعربيه)"
+    r"|(?:^| )(?:نسخه|نسخ|طبعه)(?: |$).*(?:^| )(?:منه|منها)(?: |$)"
+    r"|(?:copy|copies|edition|version) of (?:it|this one|that one)|(?:is|was) it (?:available )?in (?:english|arabic)"
+    r"|(?:do you have|have you got) it in (?:english|arabic)")
+
+
+def copy_of_it57(text):
+    """Case 10.3: «وفيه منه نسخة إنجليزية؟»، «فيه له طبعة عربية؟»، "is there an English copy of it?" — a short question about the copies of
+    the book just shown, by a pronoun (no title)."""
+    t = " ".join(normalize(re.sub(r"[؟?!.،,:;()«»\"]", " ", text or "")).split()).lower()
+    return bool(t) and len(t.split()) <= 8 and bool(_COPY_OF_IT57.search(t))
+
+
+# Cases 11.1–11.2 / 46.1 and INBOX1201 open item 2: a book the visitor has read or liked, named while asking for the next one
+_LIKED57 = re.compile(
+    r"(?:^| )(?:[وف]?(?:قريت|قرات|قريتها|قريته|خلصت|خلّصت|انهيت|اعجبتني|اعجبني|عجبتني|عجبني|حبيت|احببت|عشقت|علقت فيني|علقت في|علقت|استمتعت)"
+    r"|just finished|i finished|i ve read|i have read|i read|i loved|i liked|i enjoyed|i adored|loved|really liked)(?= |$)")
+_NEXT57 = re.compile(
+    r"(?:^| )(?:[وف]?(?:يشبه|يشبهها|يشبهه|تشبهها|تشبهه|مثلها|مثله|زيها|زيه|بنفس|نفس|ابي|ابغى|ابغي|ودي|عطني|عطيني|رشح|رشحي|رشحلي|شي|شيء|كتب|روايه|روايات"
+    r"|فاجئيني|فاجئني)|anything|something|similar|like it|like that|same|recommend|suggest|what should|what next|more like|another)(?= |$)")
+_HAVE57 = re.compile(r"(?:^| )(?:عندكم|عندك|موجود|موجوده|متوفر|متوفره|تبيعون|سعرها|سعره|بكم|do you have|is it available|in stock|how much)(?= |$)")
+
+
+def liked57(text):
+    """«قريت موسم الهجرة إلى الشمال وعلقت فيني، أبي شي يشبهها»، «أعجبتني رواية الهدنة … أحب الكتب اللي فيها عمق»، "Just finished A Thousand
+    Splendid Suns … anything with the same heart?" -> True: the titles named are books he has read (a likeness for the next one), not books
+    asked for. Not when he asks whether we have it or its price."""
+    t = " ".join(normalize(re.sub(r"[«»\"'’؟?!.،,:;()]", " ", text or "")).split()).lower()
+    if re.search(r"(?:^| )[وف]?(?:ما|مو|لم|ابد|didn t|did not|didnt|don t|never) (?:[^ ]+ )?(?:عجبتني|عجبني|اعجبتني|اعجبني|حبيت|احببت|like|liked|enjoy|enjoyed|love|loved)(?= |$)", t):
+        return False   # («ما عجبتني»، "didn't like it": a refused book is QADFIX30's, not a likeness)
+    return bool(t) and bool(_LIKED57.search(t)) and bool(_NEXT57.search(t)) and not _HAVE57.search(t)
+
+
+# «عمق / عميقة / تساؤلات / طابع إنساني / مو رائجة / غير مشهورة / مو من الكتب اللي الكل يعرفها»: how a book reads and how well known it is,
+# never a subject to look for in titles («في العمق: حوارات …»)
+_QUALITY57 = re.compile(
+    r"^(?:(?:ب|في|فيها|فيه|ذات|ذو|له|لها|كتب|كتاب|روايه|روايات|قصص|شي|اشياء|ال)?\s*)*"
+    r"(?:(?:ال)?(?:عمق|عمقها|عمقه|العمق|عميق|عميقه|عميقة|اعمق|تساؤلات|التساؤلات|تساؤل|اسئله وجوديه|طابع|الطابع|انساني|انسانيه|الانساني|الانسانيه"
+    r"|انسانية|الانسانية|غير|مو|مب|مش|ليست|ليس|مشهوره|مشهور|مشهورة|رائجه|رائج|رائجة|معروفه|معروف|معروفة|شهيره|شهير|تجاريه|تجاري|المشهوره|الرائجه"
+    r"|المعروفه|الشائعه|شائعه|عاديه|كثير|الكل|يعرفها|يعرفه|يعرفونها|اللي|الي|من|جدا|مره|اكثر|اقل|شهره|الشهره)\s*)+$"
+    r"|^(?:(?:deep|depth|profound|thoughtful|human|humane|humanity|not|less|well|widely|known|famous|popular|mainstream|underrated|hidden|gem|gems"
+    r"|obscure|lesser|little|books?|a|the|with|of|and|something|that|everyone|knows|reads)\s*)+$")
+
+
+def quality_words57(phrase):
+    """A subject made only of describing words of depth / a human touch / being little known -> True (dropped from the subjects)."""
+    t = " ".join(normalize(re.sub(r"[«»\"'؟?!.،,:;()]", " ", phrase or "")).split()).lower()
+    return bool(t) and bool(_QUALITY57.match(t))
+
+
+_LESS_KNOWN57 = re.compile(
+    r"(?:^| )[وف]?(?:مو|مب|مش|غير|ليست|ليس|ما تكون|ما يكون|بدون)\s+(?:من\s+)?(?:ال)?(?:مشهوره|مشهور|رائجه|رائج|معروفه|معروف|شهيره|شهير|تجاريه|تجاري|الكتب اللي الكل يعرفها"
+    r"|الكتب اللي كل الناس يعرفونها|اللي الكل يعرفها|اللي الكل يعرفه|الكتب المعروفه|الكتب المشهوره|الكتب الرائجه)(?= |$)"
+    r"|not (?:too |very |so )?(?:mainstream|famous|popular|well known|widely known)|lesser known|less known|little known|underrated|hidden gems?|obscure")
+
+
+def less_known57(text):
+    """«مو من الكتب اللي الكل يعرفها»، «ومو رائجة»، «غير مشهورة»، "not mainstream", "lesser known" -> True."""
+    t = " ".join(normalize(re.sub(r"[«»\"'؟?!.،,:;()]", " ", text or "")).split()).lower()
+    return bool(t) and bool(_LESS_KNOWN57.search(t))
+
+
+_HIS_SHORTER57 = re.compile(
+    r"(?:^| )[وف]?(?:له|لها|عنده|عندها|للكاتب نفسه|لنفس الكاتب|لنفس الكاتبه|لنفس المؤلف|للمؤلف نفسه|للكاتبه نفسها) (?:شي |شيء |كتاب |روايه |حاجه |وحده |واحد )?(?:اقصر|اصغر)(?= |$)"
+    r"|(?:anything|something|one|a book) shorter by (?:him|her|the same author)|shorter (?:one|book|novel) by (?:him|her|the same author)")
+
+
+def his_shorter57(text):
+    """Case 1.2: «وله شي أقصر من ثورة الأرض؟»، «عندها أقصر؟»، "anything shorter by him?" — the author's books shorter than the one named."""
+    t = " ".join(normalize(re.sub(r"[؟?!.،,:;()«»\"]", " ", text or "")).split()).lower()
+    return bool(t) and bool(_HIS_SHORTER57.search(t))
+
+
+_BEDTIME57 = re.compile(r"^(?:[وف]?(?:قبل|وقت|عند|بعد) (?:ال)?(?:نوم|منام)|قبل ما (?:انام|تنام|ينام|ننام)|قبل لا (?:انام|انام)|before (?:bed|bedtime|sleep|sleeping)"
+                        r"|at bedtime|bedtime(?: reading)?)$")
+
+
+def bedtime57(phrase):
+    """Case 19.1: «قبل النوم»، "before bed" — when a grown-up reads, not a subject."""
+    t = " ".join(normalize(re.sub(r"[«»\"'؟?!.،,:;()]", " ", phrase or "")).split()).lower()
+    return bool(t) and bool(_BEDTIME57.match(t))
+
+
+_GIFT57 = re.compile(r"(?:^| )(?:شي|شيء|كتاب|هديه|هدية|حاجه)? ?(?:رمزي|رمزيه|رمزية|بسيط|بسيطه) (?:ك|لل|ل)?(?:هديه|هدية|اهديه|اهديها)(?= |$)"
+                     r"|(?:^| )(?:ك|لل)?(?:هديه|هدية) (?:رمزي|رمزيه|رمزية)(?= |$)|(?:token|small|symbolic) gift")
+
+
+def token_gift57(text):
+    """Case 50.1: «أبي شي رمزي كهدية»، «هدية رمزية» — a small, inexpensive gift, never the allegory kind («رواية رمزية»)."""
+    t = " ".join(normalize(re.sub(r"[«»\"'؟?!.،,:;()]", " ", text or "")).split()).lower()
+    return bool(t) and bool(_GIFT57.search(t))
+
+
+def bedtime_said57(text):
+    """«تهدي أعصابي قبل النوم»، "something to read before bed" — the visitor reads at bedtime (said in his message)."""
+    t = " ".join(normalize(re.sub(r"[«»\"'؟?!.،,:;()]", " ", text or "")).split()).lower()
+    return bool(re.search(r"(?:^| )(?:قبل|وقت|عند) (?:ال)?(?:نوم|منام)(?= |$)|قبل (?:ما|لا) (?:انام|تنام|ينام|ننام)|before (?:bed|bedtime|sleep)|at bedtime", t))
