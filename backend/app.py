@@ -77,6 +77,55 @@ PRODUCTION = os.environ.get("LIBRARY_KEEPER_PRODUCTION") == "1"
 # Address the server listens on (127.0.0.1 = this computer only; 0.0.0.0 = phones on the same Wi-Fi, trial mode)
 BIND_HOST = os.environ.get("LIBRARY_KEEPER_HOST", "127.0.0.1")
 BIND_PORT = int(os.environ.get("LIBRARY_KEEPER_PORT", "8802"))
+
+
+# MINI (Ibrahim 2026-12-03 «نبغاه من اي مكان»): the Mac mini at the library serves Manar through Tailscale, each way in
+# on its own port of this computer, so where a request came from is told by the port the server took it on (the
+# server sets SERVER_PORT from its own socket; no header can change it):
+#   BIND_PORT (8802)               this computer only — the one «local» way in (keys, the first account)
+#   LIBRARY_KEEPER_TAILNET_PORT    `tailscale serve` — the admin from Ibrahim's and the staff's own devices, anywhere
+#   LIBRARY_KEEPER_PUBLIC_PORT     `tailscale funnel` — visitors from anywhere; the admin is not served on it
+# With neither set (every computer so far) nothing changes: one port, app.run, as before.
+def _port_env(name):
+    try:
+        value = int(os.environ.get(name, "") or 0)
+    except ValueError:
+        return None
+    return value if 0 < value < 65536 and value != BIND_PORT else None
+
+
+PUBLIC_PORT = _port_env("LIBRARY_KEEPER_PUBLIC_PORT")
+TAILNET_PORT = _port_env("LIBRARY_KEEPER_TAILNET_PORT")
+if TAILNET_PORT and TAILNET_PORT == PUBLIC_PORT:
+    TAILNET_PORT = None      # one port cannot be both: it stays public (the safer reading)
+
+
+def entry_kind():
+    """'public' (funnel), 'tailnet' (serve) or 'local' (this computer / every setup without the extra ports)."""
+    try:
+        port = int(request.environ.get("SERVER_PORT") or 0)
+    except (TypeError, ValueError):
+        port = 0
+    if PUBLIC_PORT and port == PUBLIC_PORT:
+        return "public"
+    if TAILNET_PORT and port == TAILNET_PORT:
+        return "tailnet"
+    return "local"
+
+
+def client_addr():
+    """The visitor's own address. Through Tailscale every request reaches the app from 127.0.0.1, so the address
+    Tailscale adds last to X-Forwarded-For is used there (an address the visitor wrote himself would come before it);
+    on the local port the socket's address, as before."""
+    if entry_kind() == "local":
+        return request.remote_addr
+    sent = [p.strip() for p in (request.headers.get("X-Forwarded-For") or "").split(",") if p.strip()]
+    return (sent[-1] if sent else None) or request.remote_addr
+
+
+def _admin_path(path, method):
+    return (path == "/admin" or path.startswith("/admin/") or path.startswith("/api/admin/")
+            or (path.startswith("/api/books/") and method == "PATCH"))
 app.secret_key = auth.secret_key()
 app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Strict",
                   SESSION_COOKIE_SECURE=PRODUCTION, SESSION_COOKIE_NAME="lk_admin",
@@ -127,6 +176,8 @@ def _needs_auth(path, method):
 @app.before_request
 def guard():
     path, method = request.path, request.method
+    if entry_kind() == "public" and _admin_path(path, method):
+        return ("Not Found", 404)     # MINI: the admin is never served to the internet, only on the tailnet port
     if not _needs_auth(path, method):
         return None
     user = current_user()
@@ -3628,7 +3679,7 @@ def recommend():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"results": [], "error": "invalid request"}), 400
-    if not limits.allow_request(request.remote_addr):
+    if not limits.allow_request(client_addr()):
         return jsonify({"results": [], "message": RATE_LIMITED}), 429
     query = str(data.get("query", "")).strip()[:500]
     exclude = data.get("exclude") if isinstance(data.get("exclude"), list) else []
@@ -3721,7 +3772,7 @@ def choose_book():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"ok": False, "error": "invalid request"}), 400
-    if not limits.allow_request(request.remote_addr):
+    if not limits.allow_request(client_addr()):
         return jsonify({"ok": False, "error": "rate_limited"}), 429
     book_id = clean_id(data.get("book_id"))
     if book_id is None:
@@ -3853,7 +3904,7 @@ def feedback():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"ok": False, "error": "invalid request"}), 400
-    if not limits.allow_feedback(request.remote_addr):
+    if not limits.allow_feedback(client_addr()):
         return jsonify({"ok": False, "error": "rate_limited"}), 429
     rating = data.get("rating")
     if not isinstance(rating, str) or rating not in FEEDBACK_RATINGS:
@@ -3889,7 +3940,7 @@ def start_tap():
     choice = start_taps.clean_choice(data.get("choice"))
     if choice is None:
         return jsonify({"ok": False, "error": "unknown choice"}), 400
-    if not start_taps.allow(request.remote_addr):
+    if not start_taps.allow(client_addr()):
         return jsonify({"ok": False, "error": "rate_limited"}), 429
     if testlog.enabled() or (session.get("uid") and current_user() is not None):
         return "", 204
@@ -3906,7 +3957,7 @@ def report_book():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"ok": False, "error": "invalid request"}), 400
-    if not limits.allow_note(request.remote_addr):
+    if not limits.allow_note(client_addr()):
         return jsonify({"ok": False, "error": "rate_limited"}), 429
     book_id = clean_id(data.get("book_id"))
     book = get_book(book_id) if book_id is not None else None
@@ -3924,7 +3975,7 @@ def suggestion():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"ok": False, "error": "invalid request"}), 400
-    if not limits.allow_note(request.remote_addr):
+    if not limits.allow_note(client_addr()):
         return jsonify({"ok": False, "error": "rate_limited"}), 429
     try:
         visitor_notes.add_suggestion(data.get("note"), data.get("language"))
@@ -3999,7 +4050,7 @@ def review_add():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"ok": False, "error": "invalid request"}), 400
-    if not limits.allow_note(request.remote_addr):
+    if not limits.allow_note(client_addr()):
         return jsonify({"ok": False, "error": "rate_limited"}), 429
     book_id = clean_id(data.get("book_id"))
     book = get_book(book_id) if book_id is not None else None
@@ -4039,7 +4090,7 @@ def shelf_check():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"error": "invalid request"}), 400
-    if not limits.allow_note(request.remote_addr):
+    if not limits.allow_note(client_addr()):
         return jsonify({"error": "rate_limited"}), 429
     language = data.get("language") if data.get("language") in ("ar", "en") else "ar"
     title = " ".join(visitor_notes.clean_text(data.get("title")).split())[:120]
@@ -4077,7 +4128,7 @@ def shelf_suggest():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"ok": False, "error": "invalid request"}), 400
-    if not limits.allow_note(request.remote_addr):
+    if not limits.allow_note(client_addr()):
         return jsonify({"ok": False, "error": "rate_limited"}), 429
     asked = " ".join(visitor_notes.clean_text(data.get("asked_as")).split())[:120]
     note = data.get("note")
@@ -18948,7 +18999,7 @@ def api_chat():
     if not isinstance(data, dict):
         return jsonify({"error": "invalid request"}), 400
     language = data.get("language") if data.get("language") in ("ar", "en") else "ar"
-    if not limits.allow_request(request.remote_addr, testlog.clean_id(data.get("conversation_id"))):
+    if not limits.allow_request(client_addr(), testlog.clean_id(data.get("conversation_id"))):
         return jsonify({"error": "rate_limited", "reply": RATE_LIMITED_EN if language == "en" else RATE_LIMITED, "books": [], "suggestions": []}), 429
     t0 = time.time()
     active = active_within_budget()
@@ -19036,13 +19087,24 @@ def admin_llm_set():
 def _is_local_request():
     """Key and address changes are accepted only from this computer, even if the
     server is exposed on the Wi-Fi for phone testing (LIBRARY_KEEPER_HOST=0.0.0.0)."""
-    return request.remote_addr in ("127.0.0.1", "::1", "localhost")
+    # MINI: through Tailscale every request comes from 127.0.0.1 too, so only the local port counts as this computer
+    return entry_kind() == "local" and request.remote_addr in ("127.0.0.1", "::1", "localhost")
+
+
+def _machine_settings_allowed():
+    """Keys and model addresses: from this computer, or (MINI 2026-12-03, Ibrahim «ابغى صلاحيات خاصة بالمطور زي
+    مفاتيح الذكاء الاصطناعي… احتاج اقدم دعم فني عن بعد») by the developer account through the tailnet port — his
+    own devices on Tailscale, from anywhere. Never from the public port (the admin is not served there at all)."""
+    if _is_local_request():
+        return True
+    user = acting_user()
+    return entry_kind() == "tailnet" and bool(user) and auth.is_developer(user["role"])
 
 
 @app.route("/api/admin/llm/key", methods=["POST"])
 def admin_llm_key():
-    if not _is_local_request():
-        return jsonify({"ok": False, "error": "حفظ المفاتيح مسموح من نفس الجهاز فقط"}), 403
+    if not _machine_settings_allowed():
+        return jsonify({"ok": False, "error": "حفظ المفاتيح مسموح من نفس الجهاز أو لحساب المطوّر عبر الشبكة الخاصة"}), 403
     data = request.get_json(silent=True) or {}
     try:
         llm.set_key(str(data.get("provider", "")), str(data.get("key", "")))
@@ -19054,8 +19116,8 @@ def admin_llm_key():
 
 @app.route("/api/admin/llm/endpoint", methods=["POST"])
 def admin_llm_endpoint():
-    if not _is_local_request():
-        return jsonify({"ok": False, "error": "تغيير العناوين مسموح من نفس الجهاز فقط"}), 403
+    if not _machine_settings_allowed():
+        return jsonify({"ok": False, "error": "تغيير العناوين مسموح من نفس الجهاز أو لحساب المطوّر عبر الشبكة الخاصة"}), 403
     data = request.get_json(silent=True) or {}
     try:
         llm.set_endpoint(str(data.get("provider", "")), str(data.get("url", "")))
@@ -20164,7 +20226,7 @@ def admin_login():
     if request.mimetype != "application/json":  # blocks cross-site form posts
         return jsonify({"error": "bad request"}), 400
     data = request.get_json(silent=True) or {}
-    user, error = auth.authenticate(data.get("username"), data.get("password"), request.remote_addr)
+    user, error = auth.authenticate(data.get("username"), data.get("password"), client_addr())
     if user is None:
         return jsonify({"error": error}), 401
     _start_session(user)
@@ -20183,7 +20245,7 @@ def admin_me_password():
     user = acting_user()
     data = request.get_json(silent=True) or {}
     full = auth.get_user(user["user_id"])
-    ok, _ = auth.authenticate(full["username"], data.get("current"), request.remote_addr)
+    ok, _ = auth.authenticate(full["username"], data.get("current"), client_addr())
     if not ok:
         return jsonify({"error": "كلمة المرور الحالية غير صحيحة"}), 400
     try:
@@ -20259,6 +20321,27 @@ def _safe(fn):
         pass
 
 
+
+def serve_mac_mini():
+    """MINI: the always-on server (Mac mini at the library). waitress, a production server, takes every port on
+    127.0.0.1 only — the Wi-Fi reaches nothing directly; Tailscale serve / funnel bring the tailnet and the internet in.
+    Many threads, because a chat turn waits for the model for a while and visitors must not queue behind it."""
+    try:
+        from waitress import serve
+    except ImportError:
+        print("waitress is not installed. Run scripts/install_mac_server.command again (it installs it).", flush=True)
+        raise SystemExit(3)
+    if BIND_HOST not in ("127.0.0.1", "localhost", "::1"):
+        print(f"LIBRARY_KEEPER_HOST={BIND_HOST} is ignored in server mode: every port listens on 127.0.0.1 only.", flush=True)
+    ports = [("local", BIND_PORT)] + [(k, p) for k, p in (("tailnet", TAILNET_PORT), ("public", PUBLIC_PORT)) if p]
+    for kind, port in ports:
+        print(f"Manar server - {kind}: http://127.0.0.1:{port}/", flush=True)
+    public = os.environ.get("LIBRARY_KEEPER_PUBLIC_URL", "").strip()
+    if public:
+        print(f"Manar server - visitors (QR): {public}", flush=True)
+    serve(app, listen=" ".join(f"127.0.0.1:{p}" for _k, p in ports), threads=16, ident="Manar",
+          connection_limit=200, channel_timeout=180)
+
 if __name__ == "__main__":
     init_db()
     seed_books()
@@ -20288,6 +20371,9 @@ if __name__ == "__main__":
     # Safe defaults: local-only, no debugger. For phone testing on the same
     # Wi-Fi, run with LIBRARY_KEEPER_HOST=0.0.0.0. For development reloads,
     # set LIBRARY_KEEPER_DEBUG=1 (never on a shared network).
+    if PUBLIC_PORT or TAILNET_PORT:
+        serve_mac_mini()
+        raise SystemExit(0)
     if BIND_HOST not in ("127.0.0.1", "localhost", "::1"):
         _ip = lan_address()
         print(f"Trial mode - phones on the same Wi-Fi: http://{_ip}:{BIND_PORT}/" if _ip

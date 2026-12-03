@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>منار على الماك ميني — دليل الإعداد</title>
+<style>
+body{font-family:"Segoe UI",Tahoma,"Geeza Pro",Arial,sans-serif;background:#FDF9F3;color:#2b1a12;line-height:1.9;margin:0;padding:24px 16px}
+main{max-width:800px;margin:0 auto}h1{color:#3F1D10;font-size:1.7rem;margin:0 0 4px}
+h2{color:#3F1D10;font-size:1.2rem;margin:30px 0 8px;border-bottom:2px solid #DC634E;padding-bottom:4px}
+p.lead{color:#6b5146;margin:0 0 18px}ol,ul{padding-inline-start:1.4em}li{margin:6px 0}
+code{background:#f1e7da;padding:1px 6px;border-radius:4px;direction:ltr;unicode-bidi:embed;font-family:Menlo,Consolas,monospace;font-size:.92em}
+.note{background:#fff;border:1px solid #e6d8c6;border-inline-start:4px solid #DC634E;padding:10px 14px;border-radius:6px;margin:12px 0}
+table{border-collapse:collapse;width:100%;margin:10px 0}td,th{border:1px solid #e6d8c6;padding:7px 10px;text-align:start;vertical-align:top}th{background:#f1e7da}
+</style></head><body><main>
+<h1>منار على الماك ميني</h1>
+<p class="lead">دليل تركيب منار كسيرفر دائم في المكتبة: الزوار يفتحونها من أي مكان، والإدارة من أجهزتكم فقط.</p>
+
+<h2>كيف تشتغل</h2>
+<table>
+<tr><th></th><th>الرابط</th><th>من يفتحه</th></tr>
+<tr><td>واجهة الزوار</td><td><code>https://اسم-الجهاز.xxxx.ts.net/</code></td><td>أي أحد، من أي مكان (هذا اللي في رمز QR)</td></tr>
+<tr><td>صفحة الإدارة</td><td><code>https://اسم-الجهاز.xxxx.ts.net:8443/admin</code></td><td>الأجهزة اللي فيها Tailscale بحسابكم فقط، من أي مكان</td></tr>
+<tr><td>على الماك ميني نفسه</td><td><code>http://127.0.0.1:8802/admin</code></td><td>من يجلس عند الجهاز (حفظ المفاتيح وأول حساب مدير من هنا فقط)</td></tr>
+</table>
+<p>صفحة الإدارة لا تُعرض أبدًا على رابط الزوار، حتى لو أحد كتب <code>/admin</code> بنفسه.</p>
+<p><b>حساب المطوّر (إبراهيم):</b> يقدر يحفظ مفاتيح الذكاء الاصطناعي ويغيّر عناوين النماذج من أجهزته على Tailscale، من أي مكان. باقي الحسابات تحفظها من الماك ميني نفسه فقط. وللدعم الفني الكامل: مشاركة الشاشة (<code>vnc://manar</code>) وSSH بالمفتاح فقط، عبر Tailscale.</p>
+<div class="note">أسهل طريقة: افتح Codex على الماك ميني داخل مجلد منار واكتب له: «اقرأ scripts/MAC_MINI_SETUP_FOR_CODEX.md ونفّذه خطوة خطوة». هو ينفّذ الخطوات أدناه ويوقف لما يحتاجك.</div>
+<div class="note">منار تمر عبر الإنترنت حتى للزوار داخل المكتبة. إذا انقطع إنترنت المكتبة، تتوقف منار للجميع إلى أن يرجع.</div>
+
+<h2>١. قبل البدء</h2>
+<ul>
+<li>الماك ميني، ومعه كيبل شبكة للراوتر (أثبت من الواي فاي)، وUPS يوصل عليه الماك والراوتر.</li>
+<li>شاشة وكيبورد وماوس للإعداد الأول فقط.</li>
+<li>حساب Tailscale (مجاني، تسجيل الدخول بإيميلك) وهو نفس الحساب على جهازك وجوالك.</li>
+<li>حساب Codex الخاص بالمكتبة.</li>
+<li>أحدث حزمة ماك لمنار (<code>ThalathSmart-…-mac.zip</code>) وفلاشة لنقل البيانات من جهاز الويندوز.</li>
+</ul>
+
+<h2>٢. إعداد macOS</h2>
+<ol>
+<li>أنشئ مستخدمًا للجهاز (مثلًا <code>manar</code>) بكلمة مرور قوية.</li>
+<li><b>الدخول التلقائي:</b> إعدادات النظام ← المستخدمون والمجموعات ← «تسجيل الدخول تلقائيًا بالمستخدم» ← manar. منار تبدأ بعد تسجيل الدخول، فبدون هذا لا ترجع بعد انقطاع الكهرباء. (إذا كان FileVault مفعّلًا فلن يظهر الخيار، أطفئه من «الخصوصية والأمن».)</li>
+<li><b>الطاقة:</b> إعدادات النظام ← الطاقة: فعّل «منع النوم التلقائي» و«البدء تلقائيًا بعد انقطاع الكهرباء». أو من Terminal:<br><code>sudo pmset -a sleep 0 autorestart 1 womp 1</code></li>
+<li>ثبّت Python 3 من <code>python.org/downloads</code>.</li>
+<li>ثبّت Codex وسجّل الدخول بحساب المكتبة: في Terminal <code>codex login</code>.</li>
+</ol>
+
+<h2>٣. Tailscale</h2>
+<ol>
+<li>ثبّت تطبيق Tailscale على الماك ميني (من App Store أو <code>tailscale.com/download</code>) وسجّل الدخول بحسابكم.</li>
+<li>من لوحة Tailscale على الويب (Machines) غيّر اسم الجهاز إلى اسم قصير مثل <code>manar</code>، لأن الاسم يصير جزءًا من الرابط.</li>
+<li>من لوحة Tailscale فعّل <b>HTTPS Certificates</b> (صفحة DNS). أول تشغيل لملف التثبيت قد يطلب تفعيل <b>Funnel</b> برابط يظهر في النافذة: افتحه ووافق.</li>
+<li>ثبّت Tailscale على جهازك وجوالك وجهاز الموظف في المكتبة بنفس الحساب، فهذي الأجهزة فقط تفتح الإدارة.</li>
+</ol>
+
+<h2>٤. نقل منار من جهاز الويندوز</h2>
+<ol>
+<li>فك ضغط حزمة الماك في مجلد ثابت على الماك ميني، مثل <code>~/Manar</code>.</li>
+<li>على جهاز الويندوز: أغلق نافذة السيرفر، ثم شغّل <code>backup_now.bat</code>، ثم <code>remove_autostart.bat</code> حتى لا يشتغل تلقائيًا بعد اليوم.</li>
+<li>انسخ مجلد <code>data</code> كاملًا من الويندوز إلى الفلاشة.</li>
+<li>على الماك ميني: ضع مجلد <code>data</code> المنسوخ مكان مجلد <code>data</code> في الحزمة. فيه الكتب والحسابات والتقييمات وتعديلات الموظفين وإعداد الإرسال اليومي لإبراهيم.</li>
+<li>لا تحذف شيئًا من جهاز الويندوز: يبقى نسخة احتياطية جاهزة لو احتجتم ترجعون له. لكن لا تشغّلوا منار على الجهازين معًا.</li>
+</ol>
+
+<h2>٥. التثبيت</h2>
+<ol>
+<li>داخل مجلد منار افتح <code>scripts</code> وانقر مرتين على <code>install_mac_server.command</code> (أول مرة: زر أيمن ← فتح).</li>
+<li>الملف يجهّز بايثون والمتطلبات، ويأخذ نسخة احتياطية، ويشغّل منار كسيرفر دائم يرجع وحده بعد أي إعادة تشغيل أو توقف، ويفتح الرابطين في Tailscale، ويفعّل النسخة الاحتياطية اليومية 03:15.</li>
+<li>في آخره يطبع الرابطين: رابط الزوار ورابط الإدارة. احفظهما.</li>
+</ol>
+
+<h2>٦. التأكد</h2>
+<ul>
+<li>من جوال على بيانات الجوال (مو واي فاي المكتبة) افتح رابط الزوار: لازم تفتح منار.</li>
+<li>من جهازك (فيه Tailscale) افتح رابط الإدارة وسجّل الدخول.</li>
+<li>من جهاز بدون Tailscale افتح رابط الإدارة: لازم ما يفتح.</li>
+<li>افتح رابط الزوار وأضف له <code>/admin</code>: لازم تطلع «Not Found».</li>
+<li>من الإدارة ← رمز QR: لازم يظهر رابط الزوار الجديد. اطبعه وبدّل الرمز القديم في المكتبة.</li>
+<li>جرّب سؤالًا في الشات وتأكد أن الرد من النموذج (Codex) وليس من البحث بالكلمات.</li>
+<li>أعد تشغيل الماك ميني وتأكد أن منار رجعت وحدها خلال دقيقة أو دقيقتين.</li>
+</ul>
+
+<h2>٧. الاستعمال اليومي</h2>
+<table>
+<tr><th>تبي</th><th>اكتب في Terminal داخل مجلد منار</th></tr>
+<tr><td>حالة السيرفر والروابط</td><td><code>scripts/install_mac_server.command --status</code></td></tr>
+<tr><td>إعادة تشغيل منار</td><td><code>launchctl kickstart -k gui/$(id -u)/com.thalath.manar.server</code></td></tr>
+<tr><td>قراءة السجل</td><td><code>tail -100 ~/Library/Logs/Manar-server.log</code></td></tr>
+<tr><td>إيقاف التشغيل الدائم</td><td><code>scripts/install_mac_server.command --remove</code></td></tr>
+</table>
+<p>التحديثات تصل كالعادة عبر القناة: يوافق المدير عليها من «التنبيهات»، ومنار تثبّتها وترجع وحدها.</p>
+<div class="note">إذا تغيّر اسم الجهاز في Tailscale يتغيّر الرابط. شغّل ملف التثبيت مرة ثانية ثم اطبع رمز QR الجديد.</div>
+</main></body></html>

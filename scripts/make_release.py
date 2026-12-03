@@ -381,7 +381,8 @@ def build_update(stage, version, info, counts, from_zips, zip_path, test_log="ke
                        ("backup_now.command", MAC_BACKUP)):
         write(os.path.join(mac, name), text, executable=True)
     os.makedirs(os.path.join(mac, "scripts"), exist_ok=True)
-    for x in ("ensure_venv.sh", "install_daily_backup.command"):
+    for x in ("ensure_venv.sh", "install_daily_backup.command",
+              "install_mac_server.command", "MAC_MINI_SETUP_FOR_CODEX.md"):   # MINI 2026-12-03: Mac mini server
         shutil.copy2(os.path.join(ROOT, "scripts", x), os.path.join(mac, "scripts", x))
         os.chmod(os.path.join(mac, "scripts", x), 0o755)
     shutil.copy2(os.path.join(stage, "data", "catalog_base.db"), os.path.join(up, "catalog.db"))
@@ -801,7 +802,8 @@ def main():
             with open(os.path.join(ROOT, "scripts", "ensure_venv.bat"), encoding="utf-8") as f:
                 write(os.path.join(stage, "scripts", "ensure_venv.bat"), f.read(), crlf=True)
             write(os.path.join(stage, "scripts", "daily_backup.bat"), WIN_DAILY, crlf=True)
-            for gone in ("ensure_venv.sh", "install_daily_backup.command"):
+            for gone in ("ensure_venv.sh", "install_daily_backup.command", "install_mac_server.command",
+                         "MAC_MINI_SETUP_FOR_CODEX.md"):
                 if os.path.exists(os.path.join(stage, "scripts", gone)):
                     os.remove(os.path.join(stage, "scripts", gone))
         else:
@@ -811,7 +813,11 @@ def main():
             shutil.copy2(os.path.join(ROOT, "scripts", "ensure_venv.sh"), os.path.join(stage, "scripts", "ensure_venv.sh"))
             shutil.copy2(os.path.join(ROOT, "scripts", "install_daily_backup.command"),
                          os.path.join(stage, "scripts", "install_daily_backup.command"))
-            for x in ("ensure_venv.sh", "install_daily_backup.command"):
+            shutil.copy2(os.path.join(ROOT, "scripts", "install_mac_server.command"),   # MINI 2026-12-03
+                         os.path.join(stage, "scripts", "install_mac_server.command"))
+            shutil.copy2(os.path.join(ROOT, "scripts", "MAC_MINI_SETUP_FOR_CODEX.md"),
+                         os.path.join(stage, "scripts", "MAC_MINI_SETUP_FOR_CODEX.md"))
+            for x in ("ensure_venv.sh", "install_daily_backup.command", "install_mac_server.command"):
                 os.chmod(os.path.join(stage, "scripts", x), 0o755)
             if os.path.exists(os.path.join(stage, "scripts", "ensure_venv.bat")):
                 os.remove(os.path.join(stage, "scripts", "ensure_venv.bat"))
